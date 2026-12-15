@@ -1,5 +1,12 @@
 # dbeaver-mcp-rs
 
+[![MCP Registry](https://img.shields.io/badge/MCP_Registry-io.github.yjgoo%2Fdbeaver--mcp--rs-2563EB?logo=modelcontextprotocol&logoColor=white)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.yjgoo%2Fdbeaver-mcp-rs/versions/latest)
+[![Release](https://img.shields.io/github/v/release/yjgoo/dbeaver-mcp-rs?logo=github)](https://github.com/yjgoo/dbeaver-mcp-rs/releases)
+[![CI](https://github.com/yjgoo/dbeaver-mcp-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/yjgoo/dbeaver-mcp-rs/actions/workflows/ci.yml)
+[![Rust](https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=black)](https://www.rust-lang.org/)
+[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-555555)](https://github.com/yjgoo/dbeaver-mcp-rs/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E)](LICENSE)
+
 [English](README.md) | **Español** | [日本語](README.ja.md) | [한국어](README.ko.md) | [Русский](README.ru.md) | [简体中文](README.zh-CN.md)
 
 > **`rs` = Rust & Security** — Un servidor [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) en Rust enfocado en privacidad y seguridad, que permite a herramientas de IA ejecutar consultas **SQL estrictamente de solo lectura** usando tus conexiones locales de [DBeaver](https://dbeaver.io/) — de forma **nativa** para PostgreSQL, MySQL/MariaDB, Oracle, SQL Server y SQLite, además de un **Puente JDBC Genérico** para ClickHouse, Snowflake, IBM DB2, Firebird, DuckDB, Trino y otras bases de datos compatibles con DBeaver (incluidos túneles SSH multisalto) — **sin exponer URLs de conexión, credenciales ni datos personales/secretos de los resultados al LLM**.

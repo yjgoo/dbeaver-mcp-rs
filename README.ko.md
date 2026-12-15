@@ -1,5 +1,12 @@
 # dbeaver-mcp-rs
 
+[![MCP Registry](https://img.shields.io/badge/MCP_Registry-io.github.yjgoo%2Fdbeaver--mcp--rs-2563EB?logo=modelcontextprotocol&logoColor=white)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.yjgoo%2Fdbeaver-mcp-rs/versions/latest)
+[![Release](https://img.shields.io/github/v/release/yjgoo/dbeaver-mcp-rs?logo=github)](https://github.com/yjgoo/dbeaver-mcp-rs/releases)
+[![CI](https://github.com/yjgoo/dbeaver-mcp-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/yjgoo/dbeaver-mcp-rs/actions/workflows/ci.yml)
+[![Rust](https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=black)](https://www.rust-lang.org/)
+[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-555555)](https://github.com/yjgoo/dbeaver-mcp-rs/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E)](LICENSE)
+
 [English](README.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Русский](README.ru.md) | [简体中文](README.zh-CN.md)
 
 > **`rs` = Rust & Security** — 프라이버시와 보안을 최우선으로 설계된 Rust 기반 [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) 서버입니다. 로컬 [DBeaver](https://dbeaver.io/)에 저장된 데이터베이스 연결(PostgreSQL, MySQL/MariaDB, Oracle, SQL Server, SQLite **네이티브 지원** + Tibero, CUBRID, ClickHouse, Snowflake, IBM DB2, DuckDB 등 기타 DBeaver JDBC 데이터베이스용 **범용 JDBC Bridge** 및 멀티홉 SSH 터널 포함)을 통해 AI 도구가 **엄격한 읽기 전용 SQL**만 실행하도록 하며, **접속 URL, 비밀번호 및 조회 결과의 민감한 개인정보/시크릿을 LLM에 절대 노출하지 않습니다**.
