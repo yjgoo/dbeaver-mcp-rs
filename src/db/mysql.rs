@@ -252,6 +252,7 @@ async fn fetch_mysql_rows_prepared(
         truncated,
         row_limit: limits.max_rows,
         truncated_values: (truncated_values > 0).then_some(truncated_values),
+        masked_values: None,
     })
 }
 
@@ -291,6 +292,7 @@ async fn fetch_mysql_rows_text(
         truncated,
         row_limit: limits.max_rows,
         truncated_values: (truncated_values > 0).then_some(truncated_values),
+        masked_values: None,
     })
 }
 

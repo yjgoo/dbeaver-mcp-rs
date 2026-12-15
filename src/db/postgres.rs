@@ -191,6 +191,7 @@ async fn run_one_statement(
             truncated,
             row_limit: limits.max_rows,
             truncated_values: (truncated_values > 0).then_some(truncated_values),
+            masked_values: None,
         })
     };
 

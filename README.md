@@ -12,6 +12,7 @@ Inspired by [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp
 |---|---|---|
 | **Connection Listing Exposure** | Returns raw JDBC `url` (if a URL embeds a password or internal host/IP, it enters the LLM context verbatim) | **Privacy by Construction**: `ConnectionListing` only includes `connectionName`, `project`, `name`, `dbType`, `available`, and a fixed `unavailableReason` enum—`url`, `host`, `port`, and `password` fields do not exist on the response struct |
 | **Error Output Privacy** | Driver errors often echo `user@ip`, JDBC URLs, or local file paths | **End-to-End Redaction (`Redactor`)**: scrubs raw URLs, plaintext & URL-encoded passwords, hostnames, `IP:port`, usernames, auth error fragments, and `DBeaverData` paths before any error leaves the server |
+| **Query Result Data Privacy** | Returns raw PII, tokens, and secrets from database rows verbatim | **Automatic Sensitive Data Masking (`DataMasker`)**: enabled by default (`standard` mode), masks secret/PII columns, checksum-verified ID cards & bank cards, phones, emails, API keys, JWTs, private keys, and nested JSON fields before rows reach the LLM |
 | **Credential Handling** | Decrypts saved credentials file | Decrypts `credentials-config.json` (AES-128-CBC) strictly in memory and resolves URL-embedded credentials seamlessly; custom `Debug` impls redact all sensitive fields (`[REDACTED]`) with zero credential logging |
 | **Read-Only Guardrails** | 4-layer read-only protection | Full **4-layer read-only protection** plus blocking MySQL `/*!...*/` executable comments, `INTO OUTFILE/DUMPFILE`, `:=` session variable assignment, `SHOW VARIABLES`, and 100+ dangerous functions |
 | **Access Scoping** | Exposes every connection in the workspace | Optional `DBEAVERMCP_ALLOWED_CONNECTIONS` / `DBEAVERMCP_DENIED_CONNECTIONS` allowlist and denylist filtering |
@@ -86,13 +87,36 @@ Connections configured with DBeaver's SSH Tunnel tab work transparently:
 - **Zero-Leak SSH Errors**: SSH errors only identify the hop index (e.g., `SSH hop 1: authentication failed`)—bastion hosts, usernames, passwords, passphrases, and local private key paths are scrubbed and never sent to the LLM.
 - **Host Keys**: Matches DBeaver's default behavior (accepts SSH server host keys without interactive verification).
 
-### 4. What This Does Not Cover
+### 4. Automatic Sensitive Data Masking (Query Results)
+
+Enabled by default (`DBEAVERMCP_MASKING_MODE=standard`), every cell returned by `execute_read_only_query` passes through a two-layer masking engine before leaving the process:
+
+- **Layer A — Column-Aware Masking** (handles `snake_case`, `camelCase`, table-qualified names, and Chinese column aliases, while exempting metadata suffixes like `_at`, `_count`, `_verified`, `is_*`):
+  - **Hard Secrets** (`password`, `passwd`, `secret`, `api_key`, `access_token`, `private_key`, `cvv`, `salt`, `密码`, `密钥`, etc.) → `[REDACTED]`
+  - **Phone / Mobile** → `138****5678`
+  - **Email** → `a***@example.com`
+  - **ID Card / Passport / SSN** → `1101**********002X`
+  - **Bank Card / Account / IBAN** → `6222***********0123`
+  - **Personal / Real Name** (`real_name`, `full_name`, `holder_name`, `姓名`, etc.) → `张**` / `A*** S***`
+  - **Address** → keeps only high-level prefix (`上海市浦东新****`) or `[REDACTED]`
+- **Layer B — Value-Pattern & Recursive JSON Masking** (catches sensitive values even in aliased columns like `SELECT mobile AS x` or inside `JSON`/`JSONB`/`TEXT` payloads):
+  - PEM private key blocks, JWTs, cloud/API keys (`sk-`, `AKIA...`, `LTAI...`, `ghp_...`, `AIza...`, `Bearer ...`), embedded DB URLs, inline `password=...` pairs
+  - Emails, Chinese mainland mobile numbers, US SSNs
+  - **Checksum-verified** Chinese 18-digit Resident ID numbers (ISO 7064 MOD 11-2) and payment bank card numbers (Luhn + card BIN prefix), avoiding false positives on 18/19-digit order or Snowflake IDs
+  - Recursive key + value inspection inside both native `JSON`/`JSONB` columns and JSON strings stored in `TEXT`/`VARCHAR`
+- **Modes & Customization**:
+  - `standard` *(default)*: all rules above
+  - `strict`: additionally masks `username`/`nickname`/`ip` columns and IPv4 addresses in values
+  - `off`: disables result-set masking
+  - Customize with `DBEAVERMCP_MASKING_EXTRA_COLUMNS`, `DBEAVERMCP_MASKING_ALLOW_COLUMNS`, and `DBEAVERMCP_MASKING_EXTRA_REGEX`. When masking modifies cells, the result includes `"maskedValues": <count>`.
+
+### 5. What This Does Not Cover
 
 No application-layer guard replaces proper database access control:
 
 - **Database Users with Write Privileges**: The strongest guarantee is connecting with a database account granted **only `SELECT`** on permitted schemas/tables.
 - **Side-Effecting User-Defined Functions (UDFs)**: Custom functions with side effects cannot be exhaustively identified by a static denylist; do not grant `EXECUTE` on them to the read-only user.
-- **Returned Query Data**: Column names and row values returned by `execute_read_only_query` are sent to your AI tool and LLM context.
+- **Returned Query Data**: While built-in masking covers common PII, financial identifiers, and secrets (and supports custom columns/regexes), arbitrary domain-specific business data returned by `execute_read_only_query` still enters the LLM context—configure `DBEAVERMCP_MASKING_EXTRA_COLUMNS` / `DBEAVERMCP_MASKING_EXTRA_REGEX` for custom sensitive fields.
 - **Connection Display Names**: If a DBeaver connection's display name itself is a raw hostname/domain, rename it inside DBeaver to a friendly alias (e.g., `rds-prod`) so even the name stays non-sensitive.
 
 ---
@@ -258,6 +282,10 @@ Every option can be set via an environment variable or a `--key=value` CLI flag 
 | `DBEAVERMCP_QUERY_MAX_ROWS_CEILING` | `--dbeavermcp.query.max-rows-ceiling` | `5000` | Maximum `maxRows` accepted |
 | `DBEAVERMCP_QUERY_TIMEOUT_SECONDS` | `--dbeavermcp.query.timeout-seconds` | `30` | Default and maximum whole-call timeout (seconds) |
 | `DBEAVERMCP_SSH_CONNECT_TIMEOUT_SECONDS` | `--dbeavermcp.ssh.connect-timeout-seconds` | `15` | Connect/auth timeout per SSH hop (seconds) |
+| `DBEAVERMCP_MASKING_MODE` | `--dbeavermcp.masking.mode` / `--masking-mode` | `standard` | Sensitive data masking mode: `standard`, `strict`, or `off` |
+| `DBEAVERMCP_MASKING_EXTRA_COLUMNS` | `--dbeavermcp.masking.extra-columns` | *(empty)* | Comma-separated additional column names/substrings to redact as `[REDACTED]` |
+| `DBEAVERMCP_MASKING_ALLOW_COLUMNS` | `--dbeavermcp.masking.allow-columns` | *(empty)* | Comma-separated column names explicitly exempted from masking |
+| `DBEAVERMCP_MASKING_EXTRA_REGEX` | `--dbeavermcp.masking.extra-regex` | *(empty)* | Custom regex pattern(s) (separated by `;;`) to redact in string values |
 | `DBEAVERMCP_QUERY_MAX_STATEMENTS` | `--dbeavermcp.query.max-statements` | `50` | Maximum statements per call |
 | `DBEAVERMCP_QUERY_MAX_VALUE_LENGTH` | `--dbeavermcp.query.max-value-length` | `65536` | Max characters (or bytes before Base64) kept per cell |
 
@@ -270,8 +298,9 @@ dbeaver-mcp-rs/
 ├── Cargo.toml
 ├── src/
 │   ├── main.rs               # Entrypoint: loads config and runs the MCP stdio server
-│   ├── config.rs             # Env var / CLI flag parsing and allowlist/denylist rules
-│   ├── redact.rs             # Secret redactor (URLs, passwords, hosts, IPs, local paths)
+│   ├── config.rs             # Env var / CLI flag parsing, allowlist/denylist & masking config
+│   ├── masking.rs            # Query-result sensitive data masker (column + value + JSON rules)
+│   ├── redact.rs             # Error secret redactor (URLs, passwords, hosts, IPs, local paths)
 │   ├── dbeaver/
 │   │   ├── crypto.rs         # DBeaver credentials-config.json AES-128-CBC decryption
 │   │   ├── url.rs            # PostgreSQL / MySQL JDBC URL parser & SSL mode mapping

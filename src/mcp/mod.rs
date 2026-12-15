@@ -9,6 +9,7 @@ use crate::db::{QueryLimits, execute_read_only_batch};
 use crate::dbeaver::workspace::{
     ConnectionListing, load_connections_with_agent, resolve_connection_by_name,
 };
+use crate::masking::DataMasker;
 use crate::ssh::probe_agent_available;
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
@@ -185,7 +186,7 @@ fn tools_list_result(config: &AppConfig) -> Value {
             {
                 "name": "execute_read_only_query",
                 "title": "Run read-only SQL",
-                "description": "Runs one or more read-only SQL statements on a DBeaver connection (identified by connectionName) under 4-layer read-only protection (lexical guard, AST syntax guard, read-only transaction, mandatory rollback) with sensitive details redacted from errors.",
+                "description": "Runs one or more read-only SQL statements on a DBeaver connection (identified by connectionName) under 4-layer read-only protection (lexical guard, AST syntax guard, read-only transaction, mandatory rollback), with automatic sensitive-data masking on results and secret redaction on errors.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -325,7 +326,8 @@ async fn run_execute_query(
         max_value_length: config.max_value_length,
     };
 
-    let response = execute_read_only_batch(&resolved, &args.statements, limits).await?;
+    let masker = DataMasker::new(config.masking.clone());
+    let response = execute_read_only_batch(&resolved, &args.statements, limits, &masker).await?;
     serde_json::to_string(&response).map_err(|e| format!("Failed to encode response: {e}"))
 }
 

@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::dbeaver::workspace::{ConnectionAvailability, DbType, ResolvedConnection};
 use crate::guard::{GuardLayer, validate_read_only_sql};
+use crate::masking::DataMasker;
 use crate::ssh::SshTunnel;
 
 #[derive(Debug, Clone, Copy)]
@@ -41,6 +42,8 @@ pub struct RowsResult {
     pub row_limit: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncated_values: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub masked_values: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,10 +73,12 @@ pub enum ErrorKind {
 
 /// Validate and execute a batch of read-only SQL statements on a resolved DBeaver connection.
 /// If SSH tunneling is configured, opens a per-call loopback tunnel and never falls back to direct connect.
+/// Applies sensitive-data masking to all returned rows before returning.
 pub async fn execute_read_only_batch(
     conn: &ResolvedConnection,
     statements: &[String],
     limits: QueryLimits,
+    masker: &DataMasker,
 ) -> Result<QueryResponse, String> {
     let route = match &conn.availability {
         ConnectionAvailability::Available(r) => r,
@@ -161,7 +166,7 @@ pub async fn execute_read_only_batch(
         route.target.clone()
     };
 
-    let results = match conn.db_type {
+    let mut results = match conn.db_type {
         DbType::Postgresql => {
             postgres::execute_batch(&effective_target, &conn.redactor, &validated, limits, deadline)
                 .await
@@ -183,6 +188,17 @@ pub async fn execute_read_only_batch(
 
     if let Some(tunnel) = active_tunnel {
         tunnel.close().await;
+    }
+
+    if masker.is_enabled() {
+        for outcome in &mut results {
+            if let StatementOutcome::Rows(rows_res) = outcome {
+                let masked = masker.mask_rows(&rows_res.columns, &mut rows_res.rows);
+                if masked > 0 {
+                    rows_res.masked_values = Some(masked);
+                }
+            }
+        }
     }
 
     Ok(QueryResponse { results })

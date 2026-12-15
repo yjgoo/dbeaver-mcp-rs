@@ -2,6 +2,52 @@ use std::collections::HashSet;
 use std::env;
 use std::path::PathBuf;
 
+/// Sensitive data masking mode for query results returned to the LLM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MaskingMode {
+    /// Disable result-set masking (explicit opt-out).
+    Off,
+    /// Default: mask secret/PII columns and high-confidence sensitive value patterns (including inside JSON).
+    #[default]
+    Standard,
+    /// Standard + mask generic name/username/IP columns and IPv4 addresses in values.
+    Strict,
+}
+
+impl MaskingMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" | "false" | "0" => Some(Self::Off),
+            "standard" | "default" | "on" | "true" | "1" => Some(Self::Standard),
+            "strict" | "high" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+}
+
+/// Configuration for query result-set sensitive data masking.
+#[derive(Debug, Clone)]
+pub struct MaskingConfig {
+    pub mode: MaskingMode,
+    /// Additional column names (case-insensitive exact or substring) to fully redact.
+    pub extra_columns: HashSet<String>,
+    /// Column names (case-insensitive) explicitly exempted from masking.
+    pub allow_columns: HashSet<String>,
+    /// Optional custom regex patterns whose matches in string values are replaced with `[REDACTED]`.
+    pub extra_regexes: Vec<String>,
+}
+
+impl Default for MaskingConfig {
+    fn default() -> Self {
+        Self {
+            mode: MaskingMode::Standard,
+            extra_columns: HashSet::new(),
+            allow_columns: HashSet::new(),
+            extra_regexes: Vec::new(),
+        }
+    }
+}
+
 /// Runtime configuration loaded from environment variables and CLI arguments.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -12,6 +58,7 @@ pub struct AppConfig {
     pub max_statements: usize,
     pub max_value_length: usize,
     pub ssh_connect_timeout_seconds: u64,
+    pub masking: MaskingConfig,
     pub allowed_connections: Option<HashSet<String>>,
     pub denied_connections: HashSet<String>,
 }
@@ -26,6 +73,7 @@ impl Default for AppConfig {
             max_statements: 50,
             max_value_length: 65536,
             ssh_connect_timeout_seconds: 15,
+            masking: MaskingConfig::default(),
             allowed_connections: None,
             denied_connections: HashSet::new(),
         }
@@ -86,6 +134,26 @@ impl AppConfig {
             && n >= 1
         {
             cfg.ssh_connect_timeout_seconds = n;
+        }
+        if let Ok(v) = env::var("DBEAVERMCP_MASKING_MODE")
+            && let Some(m) = MaskingMode::parse(&v)
+        {
+            cfg.masking.mode = m;
+        }
+        if let Ok(v) = env::var("DBEAVERMCP_MASKING_EXTRA_COLUMNS")
+            && !v.trim().is_empty()
+        {
+            cfg.masking.extra_columns = parse_csv_lower_set(&v);
+        }
+        if let Ok(v) = env::var("DBEAVERMCP_MASKING_ALLOW_COLUMNS")
+            && !v.trim().is_empty()
+        {
+            cfg.masking.allow_columns = parse_csv_lower_set(&v);
+        }
+        if let Ok(v) = env::var("DBEAVERMCP_MASKING_EXTRA_REGEX")
+            && !v.trim().is_empty()
+        {
+            cfg.masking.extra_regexes = parse_regex_list(&v);
         }
         if let Ok(v) = env::var("DBEAVERMCP_ALLOWED_CONNECTIONS")
             && !v.trim().is_empty()
@@ -150,6 +218,26 @@ impl AppConfig {
                             cfg.ssh_connect_timeout_seconds = n;
                         }
                     }
+                    "--dbeavermcp.masking.mode" | "--masking-mode" => {
+                        if let Some(m) = MaskingMode::parse(val) {
+                            cfg.masking.mode = m;
+                        }
+                    }
+                    "--dbeavermcp.masking.extra-columns" | "--masking-extra-columns" => {
+                        if !val.is_empty() {
+                            cfg.masking.extra_columns = parse_csv_lower_set(val);
+                        }
+                    }
+                    "--dbeavermcp.masking.allow-columns" | "--masking-allow-columns" => {
+                        if !val.is_empty() {
+                            cfg.masking.allow_columns = parse_csv_lower_set(val);
+                        }
+                    }
+                    "--dbeavermcp.masking.extra-regex" | "--masking-extra-regex" => {
+                        if !val.is_empty() {
+                            cfg.masking.extra_regexes = parse_regex_list(val);
+                        }
+                    }
                     "--allowed-connections" => {
                         if !val.is_empty() {
                             cfg.allowed_connections = Some(parse_csv_set(val));
@@ -191,6 +279,24 @@ impl AppConfig {
 fn parse_csv_set(input: &str) -> HashSet<String> {
     input
         .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn parse_csv_lower_set(input: &str) -> HashSet<String> {
+    input
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
+}
+
+fn parse_regex_list(input: &str) -> Vec<String> {
+    input
+        .split(";;")
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
