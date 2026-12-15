@@ -1,0 +1,61 @@
+[package]
+name = "dbeaver-mcp-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Privacy-first Rust MCP server for running read-only SQL via local DBeaver connections without exposing URLs or credentials"
+license = "MIT"
+
+[[bin]]
+name = "dbeaver-mcp-rs"
+path = "src/main.rs"
+
+[dependencies]
+# Async runtime
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "time", "sync", "fs"] }
+futures-util = "0.3"
+
+# Serialization & data types
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+rust_decimal = "1"
+uuid = "1"
+
+# DBeaver AES-128-CBC credentials decryption
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+hex = "0.4"
+
+# URL & JDBC parsing
+url = "2"
+percent-encoding = "2"
+
+# SQL AST guardrails
+sqlparser = { version = "0.55", features = ["visitor"] }
+
+# Pure-Rust async DB drivers (PostgreSQL + MySQL) with rustls (no OpenSSL dependency)
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls-ring-webpki",
+    "postgres",
+    "mysql",
+    "chrono",
+    "rust_decimal",
+    "uuid",
+    "json",
+    "macros"
+] }
+
+# Redaction regex & error handling
+regex = "1"
+thiserror = "2"
+dirs = "6"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true
+opt-level = 3

@@ -1,0 +1,129 @@
+pub mod dialects;
+pub mod lexical;
+pub mod syntax;
+
+use serde::Serialize;
+
+use crate::dbeaver::workspace::DbType;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum GuardLayer {
+    Lexical,
+    Syntax,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardRejection {
+    pub layer: GuardLayer,
+    pub message: String,
+}
+
+/// Run both Layer 1 (Lexical) and Layer 2 (AST Syntax) read-only guards.
+/// Returns the sanitized single-statement SQL (without trailing semicolon) on success.
+pub fn validate_read_only_sql(sql: &str, db_type: DbType) -> Result<String, GuardRejection> {
+    let cleaned = lexical::check_and_strip_trailing_semicolon(sql, db_type)?;
+    syntax::check_syntax(&cleaned, db_type)?;
+    Ok(cleaned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_valid_read_only_queries() {
+        let pg_ok = [
+            "SELECT 1",
+            "SELECT id, name FROM users WHERE active = true;",
+            "WITH recent AS (SELECT * FROM orders LIMIT 10) SELECT * FROM recent",
+            "EXPLAIN SELECT * FROM users WHERE id = 1",
+            "VALUES (1, 'a'), (2, 'b')",
+            "SELECT data #>> '{user,name}' FROM events WHERE note = 'a; DROP TABLE x'",
+            "SELECT $$hello; world$$ AS text_val",
+            "(SELECT 1) UNION ALL (SELECT 2)",
+        ];
+        for sql in pg_ok {
+            assert!(
+                validate_read_only_sql(sql, DbType::Postgresql).is_ok(),
+                "PG should allow: {sql}"
+            );
+        }
+
+        let mysql_ok = [
+            "SELECT * FROM orders LIMIT 20;",
+            "SHOW TABLES",
+            "SHOW DATABASES",
+            "SHOW CREATE TABLE orders",
+            "DESCRIBE orders",
+            "DESC orders",
+            "EXPLAIN SELECT * FROM orders WHERE id = 1",
+            "SELECT 'escaped \\' quote; not a separator' FROM dual",
+            "# mysql comment\nSELECT 1",
+        ];
+        for sql in mysql_ok {
+            assert!(
+                validate_read_only_sql(sql, DbType::Mysql).is_ok(),
+                "MySQL should allow: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_writes_multi_statements_locks_and_forbidden_functions() {
+        let pg_bad = [
+            ("DELETE FROM users", GuardLayer::Lexical),
+            ("INSERT INTO users VALUES (1)", GuardLayer::Lexical),
+            ("UPDATE users SET a = 1", GuardLayer::Lexical),
+            ("DROP TABLE users", GuardLayer::Lexical),
+            ("TRUNCATE TABLE users", GuardLayer::Lexical),
+            ("SET default_transaction_read_only = off", GuardLayer::Lexical),
+            ("SELECT 1; DROP TABLE users", GuardLayer::Lexical),
+            ("SELECT 1; SELECT 2", GuardLayer::Lexical),
+            ("SELECT /* /* nested */ */ 1", GuardLayer::Lexical),
+            ("SELECT 'unterminated", GuardLayer::Lexical),
+            ("SELECT * FROM users FOR UPDATE", GuardLayer::Syntax),
+            ("SELECT * FROM users FOR SHARE", GuardLayer::Syntax),
+            ("SELECT * INTO new_tbl FROM users", GuardLayer::Syntax),
+            (
+                "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+                GuardLayer::Syntax,
+            ),
+            ("EXPLAIN DELETE FROM users", GuardLayer::Syntax),
+            ("SELECT pg_read_file('/etc/passwd')", GuardLayer::Syntax),
+            ("SELECT pg_catalog.pg_terminate_backend(123)", GuardLayer::Syntax),
+            ("SELECT dblink('host=evil', 'SELECT 1')", GuardLayer::Syntax),
+            ("SELECT lo_import('/etc/passwd')", GuardLayer::Syntax),
+            ("SELECT set_config('search_path', '', false)", GuardLayer::Syntax),
+            ("SELECT current_setting('data_directory')", GuardLayer::Syntax),
+            ("SELECT nextval('orders_id_seq')", GuardLayer::Syntax),
+            ("SELECT pg_advisory_lock(1)", GuardLayer::Syntax),
+            ("SHOW ALL", GuardLayer::Syntax),
+        ];
+        for (sql, expected_layer) in pg_bad {
+            let err = validate_read_only_sql(sql, DbType::Postgresql)
+                .expect_err(&format!("PG should reject: {sql}"));
+            assert_eq!(err.layer, expected_layer, "wrong layer for '{sql}': {err:?}");
+        }
+
+        let mysql_bad = [
+            ("/*!50000 DROP TABLE users */ SELECT 1", GuardLayer::Lexical),
+            ("SELECT 1; DELETE FROM users", GuardLayer::Lexical),
+            ("CALL my_proc()", GuardLayer::Lexical),
+            ("SELECT * FROM orders FOR UPDATE", GuardLayer::Syntax),
+            ("SELECT * FROM orders LOCK IN SHARE MODE", GuardLayer::Syntax),
+            ("SELECT load_file('/etc/passwd')", GuardLayer::Syntax),
+            ("SELECT GET_LOCK('a', 10)", GuardLayer::Syntax),
+            ("SELECT SLEEP(30)", GuardLayer::Syntax),
+            ("SELECT * FROM orders INTO OUTFILE '/tmp/x'", GuardLayer::Syntax),
+            ("SELECT * FROM orders INTO DUMPFILE '/tmp/x'", GuardLayer::Syntax),
+            ("SELECT @x := 1", GuardLayer::Syntax),
+            ("SHOW VARIABLES LIKE '%dir%'", GuardLayer::Syntax),
+        ];
+        for (sql, expected_layer) in mysql_bad {
+            let err = validate_read_only_sql(sql, DbType::Mysql)
+                .expect_err(&format!("MySQL should reject: {sql}"));
+            assert_eq!(err.layer, expected_layer, "wrong layer for '{sql}': {err:?}");
+        }
+    }
+}
