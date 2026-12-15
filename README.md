@@ -1,5 +1,7 @@
 # dbeaver-mcp-rs
 
+**English** | [简体中文](README.zh-CN.md)
+
 > **`rs` = Rust & Security** — A privacy-first, pure-Rust [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that lets AI tools run strictly **read-only SQL** against your local [DBeaver](https://dbeaver.io/) PostgreSQL and MySQL connections (including multi-hop SSH tunnels) **without exposing connection URLs, credentials, or sensitive PII/secrets in query results to the LLM**.
 
 Inspired by [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp), rebuilt from scratch in Rust: a single ~15 MB native executable with instant cold start, zero JVM or OpenSSL dependencies, and privacy enforced across connection listings, error redaction, and query-result masking.
@@ -305,6 +307,8 @@ dbeaver-mcp-rs/
 │   ├── ci.yml                # Cross-platform CI (Windows / Linux / macOS)
 │   └── release.yml           # Automated 4-platform GitHub Releases + SHA256SUMS.txt
 ├── Cargo.toml
+├── README.md                 # English documentation
+├── README.zh-CN.md           # Simplified Chinese documentation
 ├── src/
 │   ├── main.rs               # Entrypoint: loads config and runs the MCP stdio server
 │   ├── config.rs             # Env var / CLI flag parsing, allowlist/denylist & masking config

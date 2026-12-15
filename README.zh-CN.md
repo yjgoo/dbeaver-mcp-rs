@@ -1,0 +1,342 @@
+# dbeaver-mcp-rs
+
+[English](README.md) | **简体中文**
+
+> **`rs` = Rust & Security** — 一个面向隐私与安全优先设计的纯 Rust [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) Server，让 AI 工具复用你本地 [DBeaver](https://dbeaver.io/) 中已配置的 PostgreSQL 和 MySQL 连接（含多跳 SSH 隧道）执行严格**只读 SQL**，同时**绝不向大模型暴露连接串、凭据，并对查询结果中的敏感数据自动脱敏**。
+
+灵感源自 [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp)，使用纯 Rust 从零重构：单个 ~15 MB 原生可执行文件、毫秒级冷启动、零 JVM/OpenSSL 依赖，从连接列表、报错脱敏到查询结果脱敏全链路保护数据隐私。
+
+---
+
+## 为什么是 `Rust & Security`？
+
+| 维度 | 传统方案 / 原版工具 | `dbeaver-mcp-rs` (**Rust & Security**) |
+|---|---|---|
+| **连接列表暴露范围** | 返回完整 JDBC `url`（若 URL 内嵌密码或内网域名/IP，会原样进入大模型上下文） | **结构级零泄露**：`ConnectionListing` 仅包含 `connectionName`、`project`、`name`、`dbType`、`available` 及固定枚举 `unavailableReason`，编译期即不存在 `url` / `host` / `port` / `password` 字段 |
+| **报错信息隐私** | 驱动连接报错常回显 `user@ip`、JDBC URL 或本地路径 | **全链路脱敏器 (`Redactor`)**：返回前自动剥离原始 URL、明文与 URL 编码密码、主机名、`IP:port`、用户名、认证报错片段及 `DBeaverData` / SSH 私钥本地路径 |
+| **查询结果数据隐私** | 将数据库行中的个人信息、密钥、Token 原样发给大模型 | **自动敏感数据脱敏 (`DataMasker`)**：默认开启（`standard` 模式），自动脱敏密钥/PII 列、通过校验位验证的身份证与银行卡、手机号、邮箱、API Key、JWT、私钥块以及嵌套 JSON 字段 |
+| **凭据处理** | 仅解密密码文件 | 内存解密 `credentials-config.json`（AES-128-CBC），并兼容解析 JDBC URL 中内嵌的凭据；核心结构体自定义 `Debug` 全量 `[REDACTED]`，零凭据日志 |
+| **只读安全护栏** | 4 层只读保护 | 完整 **4 层只读保护**，额外拦截 MySQL `/*!...*/` 可执行注释、`INTO OUTFILE/DUMPFILE`、`:=` 会话变量赋值、`SHOW VARIABLES` 与 100+ 危险函数 |
+| **连接范围控制** | 暴露工作区全部连接 | 支持 `DBEAVERMCP_ALLOWED_CONNECTIONS` / `DBEAVERMCP_DENIED_CONNECTIONS` 白名单与黑名单精细管控 |
+| **运行时与体积** | ~90 MB（含捆绑 JRE），默认 256 MB 堆上限 | **~15 MB 单个原生二进制**，纯 Rust + `rustls` + `russh`，零外部运行时依赖 |
+
+---
+
+## 支持的数据库与连接方式
+
+| 类型 | 状态 | 传输加密 | 说明 |
+|---|---|---|---|
+| **PostgreSQL** | 支持 | `rustls`（`sslmode=disable/allow/prefer/require/verify-ca/verify-full`） | 强制 `default_transaction_read_only=on`、`BEGIN TRANSACTION READ ONLY` 与 `SET LOCAL statement_timeout` |
+| **MySQL / MariaDB** | 支持 | `rustls`（`sslMode`、`useSSL`） | 强制 `SET SESSION TRANSACTION READ ONLY` 与 `START TRANSACTION READ ONLY`；对 `SHOW`/`DESCRIBE`/`EXPLAIN` 自动走文本协议，规避 MySQL `ER_UNSUPPORTED_PS (1295)` |
+| **SSH 隧道连接** | 支持 | 纯 Rust `russh`（`ring`） | 支持密码、`keyboard-interactive`、私钥文件/内嵌密钥（OpenSSH/PEM/PKCS#8/PuTTY `.ppk`，含带口令解密）、SSH Agent（`SSH_AUTH_SOCK`、Windows OpenSSH Agent、Pageant）与多跳跳板机 |
+| **其他数据库** | 暂不支持 | — | 自动标记为 `UNSUPPORTED_DATABASE` |
+
+---
+
+## 安全架构
+
+### 1. 结构级零连接泄露（Privacy by Construction）
+
+- **最小暴露输出**：`list_available_connections` 仅向大模型返回连接标识与可用状态：
+  ```json
+  {
+    "connections": [
+      {
+        "connectionName": "orders-dev",
+        "project": "General",
+        "name": "orders-dev",
+        "dbType": "mysql",
+        "available": true
+      }
+    ]
+  }
+  ```
+- **多项目同名消歧**：与 DBeaver 工作区规范一致：
+  - 连接名全局唯一 → `<name>`
+  - 跨项目重名 → `<project>/<name>`
+  - 同项目重名 → `<project>/<name> [<id>]`
+- **报错全量脱敏**：任何建连、认证或 SQL 执行报错在离开进程前都经过 `Redactor::scrub` 清洗，剥离已注册的 URL、凭据、主机、用户名及私钥路径，并用正则兜底清理 `jdbc:...`、原生 URI、`password=...`、`for user '...'@'...'`、`IP:port` 与本地路径。
+
+### 2. 四层只读 SQL 护栏
+
+每条 SQL 语句在返回结果前都必须依次通过四道防线：
+
+1. **词法护栏（Lexical Guard）**：
+   - 仅允许单条语句（至多允许末尾一个 `;`，拦截多语句注入）。
+   - 拦截未闭合字符串/标识符/注释、嵌套块注释（`/* /* ... */ */`）、`//` 歧义、MySQL 可执行条件注释（`/*!50000 ... */`）。
+   - 首关键字必须为 `SELECT`、`WITH`、`EXPLAIN`、`SHOW`、`VALUES`、`DESCRIBE` 或 `DESC`。
+2. **语法树护栏（AST Syntax Guard，基于 `sqlparser`）**：
+   - 使用 `PostgreSqlDialect` / `MySqlDialect` 解析并递归遍历整棵 AST。
+   - 拦截一切 DML/DDL/事务/权限/会话修改语句及改写型 CTE（如 `WITH d AS (DELETE ... RETURNING *) SELECT * FROM d`）。
+   - 拦截加锁子句（`FOR UPDATE`、`FOR SHARE`、`LOCK IN SHARE MODE`）、`SELECT ... INTO` / `INTO OUTFILE` / `INTO DUMPFILE`、MySQL `:=` 变量赋值、`NEXTVAL` 与 `SHOW VARIABLES`。
+   - 拦截方言危险函数（包含带 schema 限定名的调用如 `pg_catalog.pg_read_file`）：
+     - **PostgreSQL**：100+ 危险函数，含 `pg_read_file`、`pg_terminate_backend`、`dblink*`、`lo_*`、`set_config`、`current_setting`、`pg_advisory_lock*`、`query_to_xml*`、`pg_sleep*`、`nextval`、`setval` 等。
+     - **MySQL**：`load_file`、`get_lock`、`release_lock`、`release_all_locks`、`is_free_lock`、`is_used_lock`、`sleep`、`benchmark`、`sys_exec`、`sys_eval` 及复制/GTID 等待函数。
+3. **数据库层只读事务**：
+   - **PostgreSQL**：启动参数强制 `default_transaction_read_only=on`，每条语句执行 `BEGIN TRANSACTION READ ONLY` 与 `SET LOCAL statement_timeout`。
+   - **MySQL**：会话级 `SET SESSION TRANSACTION READ ONLY`、每条语句 `START TRANSACTION READ ONLY` 与尽力而为的 `SET SESSION max_execution_time`。
+4. **强制回滚与资源上限**：
+   - 每次调用独立建连，每条语句结束后无条件 `ROLLBACK`，调用结束立即关闭连接。
+   - 严格执行整次调用超时（默认 30s）、行数上限（默认 200，上限 5000）与单单元格截断（默认 65,536 字符或 Base64 前原始字节）。
+
+### 3. 隐私安全的 SSH 隧道
+
+自动读取并复用 DBeaver 连接中的 **SSH** 标签配置：
+
+- **多种认证方式**：密码认证（自动兼容 `keyboard-interactive` 回退）、私钥文件或内嵌私钥（OpenSSH Ed25519/RSA/ECDSA、PEM、PKCS#8、PuTTY `.ppk`，含带口令解密）、以及 SSH Agent（`SSH_AUTH_SOCK`、Windows OpenSSH Agent `\\.\pipe\openssh-ssh-agent`、Pageant）。
+- **多跳跳板机链**：按 DBeaver 配置顺序依次转发（`jumpServer0` → `jumpServer1` → ... → 最终跳板机 → 目标数据库），支持 `remoteHost` / `remotePort` 覆盖。
+- **仅回环监听 & 绝不降级直连**：每次调用独立在 `127.0.0.1` 随机端口建立隧道并在结束前关闭；SSH 隧道建连失败时**绝不降级直连数据库**。
+- **零泄露报错**：SSH 报错仅输出跳数与错误类别（如 `SSH hop 1: authentication failed`），绝不泄露跳板机地址、账号、口令或私钥路径。
+- **主机密钥策略**：与 DBeaver 默认行为一致（自动接受 SSH 主机密钥）。
+
+### 4. 查询结果敏感数据自动脱敏
+
+默认开启（`DBEAVERMCP_MASKING_MODE=standard`），`execute_read_only_query` 返回的每个单元格离开进程前都会经过双层脱敏引擎处理：
+
+- **第一层：列名感知脱敏**（兼容 `snake_case`、`camelCase`、表前缀与中文列别名，自动跳过 `_at`、`_count`、`_verified`、`is_*` 等元数据列）：
+  - **强敏感凭据**（`password`、`passwd`、`secret`、`api_key`、`access_token`、`private_key`、`cvv`、`salt`、`密码`、`密钥` 等）→ `[REDACTED]`
+  - **手机号 / 电话** → `138****5678`
+  - **邮箱** → `a***@example.com`
+  - **身份证 / 护照 / SSN** → `1101**********002X`
+  - **银行卡 / 账号 / IBAN** → `6222***********0123`
+  - **个人实名**（`real_name`、`full_name`、`holder_name`、`姓名` 等）→ `张**` / `A*** S***`
+  - **详细地址** → 仅保留前 6 位前缀（`上海市浦东新****`）或 `[REDACTED]`
+- **第二层：值模式与递归 JSON 脱敏**（即便 SQL 起别名如 `SELECT mobile AS x`，或数据藏在 `JSON`/`JSONB`/`TEXT` 备注里也能精准捕获）：
+  - PEM 私钥块、JWT、云/API Key（`sk-`、`AKIA...`、`LTAI...`、`ghp_...`、`AIza...`、`Bearer ...`）、连接串、内联 `password=...`
+  - 邮箱、中国大陆手机号、美国 SSN
+  - **带校验位验证**：18 位中国居民身份证（严格校验 GB 11643-1999 / ISO 7064 MOD 11-2 校验码）与银行卡号（Luhn 算法 + 卡组织 BIN 前缀校验），避免误伤 18/19 位订单号或雪花 ID
+  - 递归扫描原生 `JSON`/`JSONB` 以及存放在 `TEXT`/`VARCHAR` 中的 JSON 字符串的键名与键值
+- **模式与自定义扩展**：
+  - `standard` *（默认）*：启用上述全部规则
+  - `strict`：额外脱敏 `username` / `nickname` / `ip` 列以及文本中的 IPv4 地址
+  - `off`：关闭查询结果脱敏
+  - 支持 `DBEAVERMCP_MASKING_EXTRA_COLUMNS`（自定义脱敏列）、`DBEAVERMCP_MASKING_ALLOW_COLUMNS`（白名单豁免列）和 `DBEAVERMCP_MASKING_EXTRA_REGEX`（自定义正则）。发生脱敏时结果会自动附带 `"maskedValues": <数量>`。
+
+### 5. 安全边界说明
+
+任何应用层护栏都不能替代数据库本身的权限隔离：
+
+- **数据库账号权限**：最根本的保障是在数据库中为 AI 配置**仅有 `SELECT` 权限的只读账号**。
+- **有副作用的自定义函数（UDF）**：无法通过静态黑名单穷举所有自定义写副作用函数，请勿向只读账号授予其 `EXECUTE` 权限。
+- **非标准敏感业务字段**：内置脱敏覆盖常见 PII、金融账号与密钥，业务特有的敏感字段建议通过 `DBEAVERMCP_MASKING_EXTRA_COLUMNS` / `DBEAVERMCP_MASKING_EXTRA_REGEX` 补充配置。
+- **连接显示名称**：如果你在 DBeaver 里把连接显示名称直接命名成了数据库域名，建议在 DBeaver 里重命名为友好别名（如 `rds-prod`）。
+
+---
+
+## 快速开始
+
+### 方式一：直接下载预编译包（推荐）
+
+前往 [Releases](https://github.com/yjgoo/dbeaver-mcp-rs/releases) 页面下载对应平台的归档包：
+
+- Windows x64：`dbeaver-mcp-rs-<version>-windows-x64.zip`
+- Linux x64：`dbeaver-mcp-rs-<version>-linux-x64.tar.gz`
+- macOS Apple Silicon (ARM64)：`dbeaver-mcp-rs-<version>-macos-arm64.tar.gz`
+- macOS Intel (x64)：`dbeaver-mcp-rs-<version>-macos-x64.tar.gz`
+
+每次发布均附带 `SHA256SUMS.txt` 校验文件。解压后将 AI 工具配置指向其中的 `dbeaver-mcp-rs.exe`（Windows）或 `dbeaver-mcp-rs`（Linux/macOS）即可。
+
+### 方式二：从源码编译
+
+#### 环境要求
+- Rust 工具链（`edition = 2024`，已在 Rust 1.93.0 验证）
+- 本机已安装并配置好连接的 DBeaver
+
+#### 编译与测试
+
+```powershell
+# 运行全部单元测试、隐私测试与进程内 SSH 隧道端到端测试（均使用临时合成工作区，不读取真实 DBeaverData）
+cargo test
+
+# 编译优化后的单文件 Release 可执行程序
+cargo build --release
+```
+
+编译产物位于：
+- Windows：`target\release\dbeaver-mcp-rs.exe`
+- Linux / macOS：`target/release/dbeaver-mcp-rs`
+
+### 通过 GitHub Actions 自动发版
+
+推送任意 `v*` 语义化版本标签即可自动触发三端测试、四平台编译打包、生成 `SHA256SUMS.txt` 并发布到 GitHub Releases：
+
+```powershell
+git tag -a v0.2.0 -m "Release v0.2.0"
+git push origin v0.2.0
+```
+
+也可以在仓库的 **Actions → Release → Run workflow** 中手动触发发布。
+
+---
+
+## 接入 AI 工具
+
+### Antigravity
+
+编辑 `~/.gemini/config/mcp_config.json`（Windows 为 `C:\Users\<user>\.gemini\config\mcp_config.json`）：
+
+```json
+{
+  "mcpServers": {
+    "dbeaver-mcp": {
+      "command": "D:\\projects\\dbeaver-mcp-rs\\target\\release\\dbeaver-mcp-rs.exe"
+    }
+  }
+}
+```
+
+如需限制允许访问的连接、调整脱敏策略或指向独立隔离的 DBeaver 工作区，可通过 `env` 配置：
+
+```json
+{
+  "mcpServers": {
+    "dbeaver-mcp": {
+      "command": "D:\\projects\\dbeaver-mcp-rs\\target\\release\\dbeaver-mcp-rs.exe",
+      "env": {
+        "DBEAVERMCP_ALLOWED_CONNECTIONS": "dev-mysql,test-pg",
+        "DBEAVERMCP_QUERY_TIMEOUT_SECONDS": "15",
+        "DBEAVERMCP_MASKING_MODE": "standard",
+        "DBEAVERMCP_MASKING_EXTRA_COLUMNS": "salary,tax_no"
+      }
+    }
+  }
+}
+```
+
+### Cursor
+
+将相同的 `mcpServers` 配置写入 `~/.cursor/mcp.json`。
+
+### Claude Code
+
+```powershell
+claude mcp add --scope user --transport stdio dbeaver-mcp -- "D:\projects\dbeaver-mcp-rs\target\release\dbeaver-mcp-rs.exe"
+```
+
+### Codex CLI
+
+添加到 `~/.codex/config.toml`：
+
+```toml
+[mcp_servers.dbeaver-mcp]
+command = 'D:\projects\dbeaver-mcp-rs\target\release\dbeaver-mcp-rs.exe'
+```
+
+---
+
+## MCP 工具说明
+
+### `list_available_connections`
+
+无需参数。每次调用实时扫描 DBeaver 工作区（增删改连接无需重启 MCP Server），仅返回隐私安全的连接元数据：
+
+| 字段 | 说明 |
+|---|---|
+| `connectionName` | 传给 `execute_read_only_query` 的唯一连接名称 |
+| `project` | 所属 DBeaver 项目名 |
+| `name` | DBeaver 中的连接显示名称 |
+| `dbType` | `postgresql`、`mysql` 或 `unsupported` |
+| `available` | 当前是否可查询 |
+| `unavailableReason` | 仅不可用时出现：`CREDENTIALS_NOT_SAVED`、`UNSUPPORTED_DATABASE`、`SSH_CREDENTIALS_NOT_SAVED`、`SSH_KEY_NOT_FOUND`、`SSH_AGENT_NOT_FOUND` 或 `INVALID_CONFIGURATION` |
+
+### `execute_read_only_query`
+
+| 参数 | 必填 | 默认值 | 说明 |
+|---|---|---|---|
+| `connectionName` | 是 | — | 来自 `list_available_connections` 的连接标识 |
+| `statements` | 是 | — | SQL 语句列表，**每项一条语句**，按顺序执行（默认上限 50 条） |
+| `timeoutInSeconds` | 否 | `30` | 整次调用超时秒数（含 SSH 与 DB 建连，范围 `1..=配置上限`） |
+| `maxRows` | 否 | `200` | 每条语句最多返回行数（范围 `1..=5000`） |
+
+返回紧凑 JSON（单条语句失败不会中断同批次后续语句）；触发脱敏时附带 `maskedValues` 统计：
+
+```json
+{
+  "results": [
+    {
+      "columns": ["id", "phone", "email", "status"],
+      "rows": [
+        [1, "138****5678", "a***@example.com", "PAID"],
+        [2, "139****4321", "b***@example.com", "PENDING"]
+      ],
+      "truncated": true,
+      "rowLimit": 2,
+      "maskedValues": 4
+    },
+    {
+      "error": {
+        "kind": "REJECTED",
+        "message": "statement must start with one of [SELECT, WITH, EXPLAIN, SHOW, VALUES, DESCRIBE, DESC]; found 'DELETE'",
+        "rejectedBy": "LEXICAL"
+      }
+    }
+  ]
+}
+```
+
+---
+
+## 配置项（环境变量 & 启动参数）
+
+所有配置项同时支持环境变量与 `--key=value` CLI 参数（CLI 参数优先级高于环境变量）：
+
+| 环境变量 | CLI 参数 | 默认值 | 说明 |
+|---|---|---|---|
+| `DBEAVERMCP_DBEAVER_WORKSPACE_DIR` | `--dbeavermcp.dbeaver.workspace-dir` / `--workspace-dir` | 系统默认 DBeaver `workspace6` | DBeaver 工作区路径（Windows 默认 `%APPDATA%\DBeaverData\workspace6`） |
+| `DBEAVERMCP_ALLOWED_CONNECTIONS` | `--allowed-connections` | *(不限)* | 逗号分隔的连接白名单（匹配 `connectionName`、`name` 或 `project/name`） |
+| `DBEAVERMCP_DENIED_CONNECTIONS` | `--denied-connections` | *(空)* | 逗号分隔的连接黑名单（优先级高于白名单） |
+| `DBEAVERMCP_QUERY_DEFAULT_MAX_ROWS` | `--dbeavermcp.query.default-max-rows` | `200` | 未传 `maxRows` 时的默认行数上限 |
+| `DBEAVERMCP_QUERY_MAX_ROWS_CEILING` | `--dbeavermcp.query.max-rows-ceiling` | `5000` | 允许请求的最大 `maxRows` |
+| `DBEAVERMCP_QUERY_TIMEOUT_SECONDS` | `--dbeavermcp.query.timeout-seconds` | `30` | 默认且最大的整次调用超时（秒） |
+| `DBEAVERMCP_SSH_CONNECT_TIMEOUT_SECONDS` | `--dbeavermcp.ssh.connect-timeout-seconds` | `15` | 每一跳 SSH 建连/认证超时（秒） |
+| `DBEAVERMCP_MASKING_MODE` | `--dbeavermcp.masking.mode` / `--masking-mode` | `standard` | 敏感数据脱敏模式：`standard`、`strict` 或 `off` |
+| `DBEAVERMCP_MASKING_EXTRA_COLUMNS` | `--dbeavermcp.masking.extra-columns` / `--masking-extra-columns` | *(空)* | 逗号分隔的额外脱敏列名/子串（全量替换为 `[REDACTED]`） |
+| `DBEAVERMCP_MASKING_ALLOW_COLUMNS` | `--dbeavermcp.masking.allow-columns` / `--masking-allow-columns` | *(空)* | 逗号分隔的豁免列名（跳过脱敏） |
+| `DBEAVERMCP_MASKING_EXTRA_REGEX` | `--dbeavermcp.masking.extra-regex` / `--masking-extra-regex` | *(空)* | 自定义敏感文本正则（多条用 `;;` 分隔） |
+| `DBEAVERMCP_QUERY_MAX_STATEMENTS` | `--dbeavermcp.query.max-statements` | `50` | 单次调用最多执行的语句数 |
+| `DBEAVERMCP_QUERY_MAX_VALUE_LENGTH` | `--dbeavermcp.query.max-value-length` | `65536` | 单单元格截断阈值（字符数或 Base64 编码前字节数） |
+
+---
+
+## 项目结构
+
+```text
+dbeaver-mcp-rs/
+├── .github/workflows/
+│   ├── ci.yml                # Windows / Linux / macOS 跨平台 CI 测试
+│   └── release.yml           # 四平台自动编译打包、SHA256SUMS 与 GitHub Release 发布
+├── Cargo.toml
+├── README.md                 # 英文文档
+├── README.zh-CN.md           # 简体中文文档
+├── src/
+│   ├── main.rs               # 入口：加载配置并启动 MCP stdio 服务
+│   ├── config.rs             # 环境变量 / CLI 参数解析、黑白名单与脱敏配置
+│   ├── masking.rs            # 查询结果敏感数据脱敏引擎（列名 + 值模式 + 递归 JSON）
+│   ├── redact.rs             # 报错敏感信息脱敏器（URL / 密码 / 主机 / IP / 本地路径）
+│   ├── dbeaver/
+│   │   ├── crypto.rs         # DBeaver credentials-config.json AES-128-CBC 解密
+│   │   ├── url.rs            # PostgreSQL / MySQL JDBC URL 解析与 SSL 模式映射
+│   │   └── workspace.rs      # 多项目扫描、同名消歧与隐私安全 ConnectionListing
+│   ├── guard/
+│   │   ├── lexical.rs        # Layer 1 词法扫描（单语句、注释与关键字护卫）
+│   │   ├── syntax.rs         # Layer 2 sqlparser AST 递归只读审查
+│   │   └── dialects.rs       # PostgreSQL / MySQL 禁用危险函数表
+│   ├── db/
+│   │   ├── postgres.rs       # PostgreSQL 纯 Rust 只读执行器与类型解码
+│   │   ├── mysql.rs          # MySQL 纯 Rust 只读执行器（含文本协议自适应）
+│   │   └── value.rs          # 字符/字节截断与高精度 Decimal 序列化
+│   ├── ssh/
+│   │   └── mod.rs            # 纯 Rust 单跳/多跳 SSH 隧道（127.0.0.1:0 本地转发）
+│   └── mcp/
+│       └── mod.rs            # MCP JSON-RPC 2.0 Stdio 协议与工具处理器
+└── tests/
+    ├── mcp_privacy_e2e.rs    # 隐私零泄露测试与真实二进制 stdio 端到端测试
+    └── ssh_tunnel_e2e.rs     # 进程内 SSH 单跳与双跳跳板机转发端到端测试
+```
+
+---
+
+## 致谢与许可
+
+- 设计灵感与护栏规范参考自 [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp)、[dbeaver-config](https://github.com/FelipeFlohr/dbeaver-config) 与 [dbpeek](https://github.com/FelipeFlohr/dbpeek)。
+- 基于 [MIT License](LICENSE) 开源。
