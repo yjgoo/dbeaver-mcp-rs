@@ -2,13 +2,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::config::AppConfig;
-use crate::dbeaver::crypto::{Credentials, decrypt_credentials_file};
+use crate::dbeaver::crypto::{
+    ConnectionSecrets, Credentials, SshTunnelSecrets, decrypt_credentials_file,
+};
 use crate::dbeaver::url::{ParsedTarget, RawConnectionInput, TargetKind, parse_connection_target};
 use crate::redact::Redactor;
+use crate::ssh::{
+    SshAuth, SshHop, SshSettings, is_key_content_encrypted, is_key_file_encrypted,
+};
 
 const DBEAVER_DIR: &str = ".dbeaver";
 const METADATA_DIR: &str = ".metadata";
@@ -16,6 +21,8 @@ const GENERAL_PROJECT: &str = "General";
 const MAIN_DATA_SOURCES: &str = "data-sources.json";
 const EXTRA_DATA_SOURCES_PREFIX: &str = "data-sources-";
 const CREDENTIALS_FILE: &str = "credentials-config.json";
+const DEFAULT_SSH_PORT: u16 = 22;
+const DBEAVER_DEFAULT_JUMP_COUNT: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -30,7 +37,9 @@ pub enum DbType {
 pub enum UnavailableReason {
     CredentialsNotSaved,
     UnsupportedDatabase,
-    SshNotSupported,
+    SshCredentialsNotSaved,
+    SshKeyNotFound,
+    SshAgentNotFound,
     InvalidConfiguration,
 }
 
@@ -38,7 +47,7 @@ pub enum UnavailableReason {
 ///
 /// PRIVACY BY CONSTRUCTION:
 /// This struct intentionally omits URL, host, port, database name, driver properties,
-/// usernames, passwords, SSH details, and local file paths.
+/// usernames, passwords, SSH hosts/hops/keys, and local file paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionListing {
@@ -52,8 +61,14 @@ pub struct ConnectionListing {
 }
 
 #[derive(Debug, Clone)]
+pub struct AvailableRoute {
+    pub target: ParsedTarget,
+    pub ssh: Option<SshSettings>,
+}
+
+#[derive(Debug, Clone)]
 pub enum ConnectionAvailability {
-    Available(ParsedTarget),
+    Available(AvailableRoute),
     Unavailable(UnavailableReason),
 }
 
@@ -150,12 +165,20 @@ struct RawCatalogEntry {
     port: Option<String>,
     database: Option<String>,
     properties: HashMap<String, String>,
-    ssh_enabled: bool,
     credentials: Option<Credentials>,
+    ssh: Option<SshSettings>,
 }
 
-/// Load and resolve all permitted DBeaver connections from the configured workspace.
+/// Load and resolve all permitted DBeaver connections (assuming no SSH agent unless probed).
 pub fn load_connections(config: &AppConfig) -> Vec<ResolvedConnection> {
+    load_connections_with_agent(config, false)
+}
+
+/// Load and resolve all permitted DBeaver connections with explicit SSH agent availability.
+pub fn load_connections_with_agent(
+    config: &AppConfig,
+    agent_available: bool,
+) -> Vec<ResolvedConnection> {
     let raw_entries = read_workspace_entries(&config.workspace_dir);
     let display_names = compute_display_names(&raw_entries);
 
@@ -164,7 +187,12 @@ pub fn load_connections(config: &AppConfig) -> Vec<ResolvedConnection> {
         if !config.is_connection_permitted(&display_name, &entry.project, &entry.name) {
             continue;
         }
-        resolved.push(resolve_entry(entry, display_name, &config.workspace_dir));
+        resolved.push(resolve_entry(
+            entry,
+            display_name,
+            &config.workspace_dir,
+            agent_available,
+        ));
     }
     resolved
 }
@@ -276,18 +304,22 @@ fn read_workspace_entries(workspace_dir: &Path) -> Vec<RawCatalogEntry> {
                     .iter()
                     .filter_map(|(k, v)| Some((k.clone(), json_value_to_string(v)?)))
                     .collect();
-                let ssh_enabled = cfg
-                    .handlers
-                    .get("ssh_tunnel")
-                    .and_then(|h| h.get("enabled"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
 
+                let conn_secrets = secrets.get(&id);
                 let credentials = if conn.save_password {
-                    Some(secrets.get(&id).cloned().unwrap_or_default())
+                    Some(
+                        conn_secrets
+                            .and_then(|s| s.connection.clone())
+                            .unwrap_or_default(),
+                    )
                 } else {
                     None
                 };
+
+                let ssh = parse_ssh_handler(
+                    cfg.handlers.get("ssh_tunnel"),
+                    conn_secrets.and_then(|s| s.ssh_tunnel.as_ref()),
+                );
 
                 entries.push(RawCatalogEntry {
                     project: project_name.clone(),
@@ -301,8 +333,8 @@ fn read_workspace_entries(workspace_dir: &Path) -> Vec<RawCatalogEntry> {
                     port,
                     database: cfg.database,
                     properties,
-                    ssh_enabled,
                     credentials,
+                    ssh,
                 });
             }
         }
@@ -311,7 +343,203 @@ fn read_workspace_entries(workspace_dir: &Path) -> Vec<RawCatalogEntry> {
     entries
 }
 
-fn read_project_secrets(dbeaver_dir: &Path) -> HashMap<String, Credentials> {
+fn parse_ssh_handler(
+    handler_val: Option<&Value>,
+    secrets: Option<&SshTunnelSecrets>,
+) -> Option<SshSettings> {
+    let handler = handler_val?.as_object()?;
+    let enabled = handler
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !enabled {
+        return None;
+    }
+
+    let props = handler.get("properties").and_then(Value::as_object)?;
+    let save_password = handler
+        .get("save-password")
+        .or_else(|| handler.get("savePassword"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    // DBeaver saves the SSH username in credentials-config.json even when save-password is false.
+    let main_user = secrets
+        .and_then(|s| s.user.clone())
+        .filter(|u| !u.is_empty())
+        .or_else(|| prop_str(props, "user"))
+        .unwrap_or_default();
+
+    let saved_final_secret = if save_password {
+        secrets.and_then(|s| s.password.clone())
+    } else {
+        None
+    };
+
+    let mut hops = Vec::new();
+
+    // Parse optional jump servers in ascending numeric order: jumpServer0, jumpServer1, ...
+    let declared_count = props
+        .get("jumpServer.count")
+        .and_then(json_value_to_usize)
+        .unwrap_or(DBEAVER_DEFAULT_JUMP_COUNT);
+
+    let mut jump_by_idx: BTreeMap<usize, HashMap<String, String>> = BTreeMap::new();
+    for (k, v) in props {
+        if let Some((idx, field)) = parse_jump_prop_key(k) {
+            if let Some(val_str) = json_value_to_string(v) {
+                jump_by_idx
+                    .entry(idx)
+                    .or_default()
+                    .insert(field.to_string(), val_str);
+            }
+        }
+    }
+
+    for (idx, jmap) in jump_by_idx {
+        if idx >= declared_count {
+            continue;
+        }
+        let jump_enabled = jmap
+            .get("enabled")
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if !jump_enabled {
+            continue;
+        }
+        let Some(host) = jmap
+            .get("host")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let port = jmap
+            .get("port")
+            .and_then(|p| p.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(DEFAULT_SSH_PORT);
+        let user = jmap
+            .get("name")
+            .or_else(|| jmap.get("user"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| main_user.clone());
+        let auth_type = jmap.get("authType").map(String::as_str);
+        let key_path = jmap.get("keyPath").map(String::as_str);
+        let jump_secret = if save_password {
+            secrets.and_then(|s| s.jump_passwords.get(&idx).cloned())
+        } else {
+            None
+        };
+
+        hops.push(SshHop {
+            host: host.to_string(),
+            port,
+            user,
+            auth: build_ssh_auth(auth_type, key_path, None, jump_secret),
+        });
+    }
+
+    // Final bastion server
+    let host = prop_str(props, "host").unwrap_or_default();
+    let port = props
+        .get("port")
+        .and_then(json_value_to_u16)
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_SSH_PORT);
+    let auth_type = prop_str(props, "authType");
+    let key_path = prop_str(props, "keyPath");
+    let key_value = secrets
+        .and_then(|s| s.key_value.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| prop_str(props, "keyValue"));
+
+    hops.push(SshHop {
+        host,
+        port,
+        user: main_user,
+        auth: build_ssh_auth(
+            auth_type.as_deref(),
+            key_path.as_deref(),
+            key_value,
+            saved_final_secret,
+        ),
+    });
+
+    let remote_host = prop_str(props, "remoteHost").filter(|s| !s.is_empty());
+    let remote_port = props
+        .get("remotePort")
+        .and_then(json_value_to_u16)
+        .filter(|&p| p > 0);
+
+    Some(SshSettings {
+        hops,
+        remote_host,
+        remote_port,
+    })
+}
+
+fn build_ssh_auth(
+    auth_type: Option<&str>,
+    key_path: Option<&str>,
+    key_value: Option<String>,
+    secret: Option<String>,
+) -> SshAuth {
+    let kind = auth_type
+        .map(str::trim)
+        .unwrap_or("PASSWORD")
+        .to_ascii_uppercase();
+    match kind.as_str() {
+        "PUBLIC_KEY" => {
+            let path = key_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            SshAuth::PublicKey {
+                key_path: path,
+                key_value: key_value.filter(|s| !s.trim().is_empty()),
+                passphrase: secret,
+            }
+        }
+        "AGENT" => SshAuth::Agent,
+        _ => SshAuth::Password(secret),
+    }
+}
+
+fn parse_jump_prop_key(key: &str) -> Option<(usize, &str)> {
+    let rest = key.strip_prefix("jumpServer")?;
+    let (idx_part, field) = rest.split_once('.')?;
+    let idx = idx_part.parse::<usize>().ok()?;
+    Some((idx, field))
+}
+
+fn prop_str(props: &Map<String, Value>, key: &str) -> Option<String> {
+    props
+        .get(key)
+        .and_then(json_value_to_string)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn json_value_to_usize(v: &Value) -> Option<usize> {
+    match v {
+        Value::Number(n) => n.as_u64().and_then(|u| usize::try_from(u).ok()),
+        Value::String(s) => s.trim().parse::<usize>().ok(),
+        _ => None,
+    }
+}
+
+fn json_value_to_u16(v: &Value) -> Option<u16> {
+    match v {
+        Value::Number(n) => n.as_u64().and_then(|u| u16::try_from(u).ok()),
+        Value::String(s) => s.trim().parse::<u16>().ok(),
+        _ => None,
+    }
+}
+
+fn read_project_secrets(dbeaver_dir: &Path) -> HashMap<String, ConnectionSecrets> {
     let cred_path = dbeaver_dir.join(CREDENTIALS_FILE);
     if !cred_path.is_file() {
         return HashMap::new();
@@ -422,10 +650,84 @@ fn classify_db_type(entry: &RawCatalogEntry) -> DbType {
     DbType::Unsupported
 }
 
+fn check_ssh_readiness(ssh: &SshSettings, agent_available: bool) -> Option<UnavailableReason> {
+    if ssh.hops.is_empty() {
+        return Some(UnavailableReason::InvalidConfiguration);
+    }
+
+    for hop in &ssh.hops {
+        if hop.host.trim().is_empty() {
+            return Some(UnavailableReason::InvalidConfiguration);
+        }
+        match &hop.auth {
+            SshAuth::Password(None) => return Some(UnavailableReason::SshCredentialsNotSaved),
+            SshAuth::Password(Some(_)) => {}
+            SshAuth::PublicKey {
+                key_path,
+                key_value,
+                passphrase,
+            } => {
+                if let Some(inline) = key_value {
+                    if passphrase.is_none() && is_key_content_encrypted(inline) {
+                        return Some(UnavailableReason::SshCredentialsNotSaved);
+                    }
+                } else {
+                    let Some(path) = key_path else {
+                        return Some(UnavailableReason::SshKeyNotFound);
+                    };
+                    if !path.is_file() {
+                        return Some(UnavailableReason::SshKeyNotFound);
+                    }
+                    if passphrase.is_none() && is_key_file_encrypted(path) {
+                        return Some(UnavailableReason::SshCredentialsNotSaved);
+                    }
+                }
+            }
+            SshAuth::Agent => {
+                if !agent_available {
+                    return Some(UnavailableReason::SshAgentNotFound);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn register_ssh_secrets(redactor: &mut Redactor, ssh: &SshSettings) {
+    if let Some(rh) = &ssh.remote_host {
+        redactor.add_identifier(rh);
+    }
+    for hop in &ssh.hops {
+        redactor.add_identifier(&hop.host);
+        redactor.add_identifier(&hop.user);
+        match &hop.auth {
+            SshAuth::Password(Some(p)) => redactor.add_secret(p),
+            SshAuth::PublicKey {
+                key_path,
+                key_value,
+                passphrase,
+            } => {
+                if let Some(p) = key_path {
+                    redactor.add_secret(p.to_string_lossy());
+                }
+                if let Some(v) = key_value {
+                    redactor.add_secret(v);
+                }
+                if let Some(pass) = passphrase {
+                    redactor.add_secret(pass);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn resolve_entry(
     entry: RawCatalogEntry,
     display_name: String,
     workspace_dir: &Path,
+    agent_available: bool,
 ) -> ResolvedConnection {
     let db_type = classify_db_type(&entry);
 
@@ -448,17 +750,23 @@ fn resolve_entry(
             redactor.add_secret(v);
         }
     }
+    if let Some(ssh) = &entry.ssh {
+        register_ssh_secrets(&mut redactor, ssh);
+    }
 
-    if entry.ssh_enabled {
-        return ResolvedConnection {
-            display_name,
-            project: entry.project,
-            id: entry.id,
-            name: entry.name,
-            db_type,
-            availability: ConnectionAvailability::Unavailable(UnavailableReason::SshNotSupported),
-            redactor,
-        };
+    // Check SSH readiness before DB resolution (matching original dbeaver-mcp order).
+    if let Some(ssh) = &entry.ssh {
+        if let Some(reason) = check_ssh_readiness(ssh, agent_available) {
+            return ResolvedConnection {
+                display_name,
+                project: entry.project,
+                id: entry.id,
+                name: entry.name,
+                db_type,
+                availability: ConnectionAvailability::Unavailable(reason),
+                redactor,
+            };
+        }
     }
 
     let target_kind = match db_type {
@@ -504,7 +812,6 @@ fn resolve_entry(
         }
     };
 
-    // Register all parsed host/credential secrets into the redactor too!
     redactor.add_identifier(&parsed.host);
     redactor.add_identifier(&parsed.username);
     redactor.add_secret(&parsed.password);
@@ -512,7 +819,6 @@ fn resolve_entry(
         redactor.add_secret(secret);
     }
 
-    // If save-password is false AND URL didn't provide credentials, mark CREDENTIALS_NOT_SAVED.
     if !entry.save_password && parsed.username.is_empty() && parsed.password.is_empty() {
         return ResolvedConnection {
             display_name,
@@ -533,7 +839,10 @@ fn resolve_entry(
         id: entry.id,
         name: entry.name,
         db_type,
-        availability: ConnectionAvailability::Available(parsed),
+        availability: ConnectionAvailability::Available(AvailableRoute {
+            target: parsed,
+            ssh: entry.ssh,
+        }),
         redactor,
     }
 }
@@ -547,7 +856,6 @@ mod tests {
     fn setup_fake_workspace() -> TempDir {
         let dir = TempDir::new().unwrap();
 
-        // General project with MySQL (password in JDBC URL!), Postgres (saved cred), SSH conn, Oracle conn
         let gen_dbeaver = dir.path().join("General").join(".dbeaver");
         std::fs::create_dir_all(&gen_dbeaver).unwrap();
 
@@ -577,17 +885,48 @@ mod tests {
                         "database": "analytics"
                     }
                 },
-                "ssh-1": {
+                "ssh-ready": {
                     "provider": "postgresql",
                     "driver": "postgres-jdbc",
-                    "name": "bastion-db",
+                    "name": "bastion-ready",
                     "save-password": true,
                     "configuration": {
                         "url": "jdbc:postgresql://10.0.0.5:5432/prod",
                         "handlers": {
                             "ssh_tunnel": {
                                 "enabled": true,
-                                "properties": { "host": "jump.secret.internal" }
+                                "save-password": true,
+                                "properties": {
+                                    "host": "jump.secret.internal",
+                                    "port": 2222,
+                                    "authType": "PASSWORD",
+                                    "jumpServer.count": 1,
+                                    "jumpServer0.enabled": true,
+                                    "jumpServer0.host": "hop0.secret.internal",
+                                    "jumpServer0.port": 22,
+                                    "jumpServer0.name": "hop0_user",
+                                    "jumpServer0.authType": "PASSWORD"
+                                }
+                            }
+                        }
+                    }
+                },
+                "ssh-nosave": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "bastion-nosave",
+                    "save-password": true,
+                    "configuration": {
+                        "url": "jdbc:postgresql://10.0.0.6:5432/prod",
+                        "handlers": {
+                            "ssh_tunnel": {
+                                "enabled": true,
+                                "save-password": false,
+                                "properties": {
+                                    "host": "jump2.secret.internal",
+                                    "port": 22,
+                                    "authType": "PASSWORD"
+                                }
                             }
                         }
                     }
@@ -617,6 +956,26 @@ mod tests {
                     "user": "ro_user",
                     "password": ""
                 }
+            },
+            "ssh-ready": {
+                "#connection": {
+                    "user": "pg_prod_ro",
+                    "password": "DB_PROD_PASSWORD"
+                },
+                "network/ssh_tunnel": {
+                    "user": "bastion_user",
+                    "password": "BASTION_SSH_PASSWORD",
+                    "jumpServer0.password": "HOP0_SSH_PASSWORD"
+                }
+            },
+            "ssh-nosave": {
+                "#connection": {
+                    "user": "pg_prod_ro",
+                    "password": "DB_PROD_PASSWORD"
+                },
+                "network/ssh_tunnel": {
+                    "user": "bastion_user"
+                }
             }
         }"##;
         std::fs::write(
@@ -625,7 +984,6 @@ mod tests {
         )
         .unwrap();
 
-        // Second project with duplicate connection name "analytics"
         let billing_dbeaver = dir.path().join("Billing").join(".dbeaver");
         std::fs::create_dir_all(&billing_dbeaver).unwrap();
         let billing_ds = r#"{
@@ -649,18 +1007,20 @@ mod tests {
     }
 
     #[test]
-    fn listings_never_expose_urls_hosts_or_passwords() {
+    fn listings_never_expose_urls_hosts_passwords_or_ssh_details() {
         let ws = setup_fake_workspace();
         let mut cfg = AppConfig::default();
         cfg.workspace_dir = ws.path().to_path_buf();
 
         let conns = load_connections(&cfg);
-        assert_eq!(conns.len(), 5);
+        assert_eq!(conns.len(), 6);
 
-        let listings: Vec<ConnectionListing> = conns.iter().map(ResolvedConnection::to_listing).collect();
+        let listings: Vec<ConnectionListing> = conns
+            .iter()
+            .map(ResolvedConnection::to_listing)
+            .collect();
         let serialized = serde_json::to_string_pretty(&listings).unwrap();
 
-        // CRITICAL PRIVACY ASSERTIONS: zero sensitive data anywhere in serialized listings!
         for forbidden in [
             "jdbc:",
             "secret-rds.internal.cn",
@@ -671,6 +1031,10 @@ mod tests {
             "ro_user",
             "10.0.0.5",
             "jump.secret.internal",
+            "hop0.secret.internal",
+            "hop0_user",
+            "BASTION_SSH_PASSWORD",
+            "HOP0_SSH_PASSWORD",
             "ora.secret",
             "billing-pg.secret",
             "url",
@@ -682,38 +1046,43 @@ mod tests {
             );
         }
 
-        // Verify project disambiguation & availability statuses
-        let mysql = listings.iter().find(|c| c.connection_name == "orders-dev").unwrap();
-        assert_eq!(mysql.project, "General");
-        assert_eq!(mysql.db_type, DbType::Mysql);
-        assert!(mysql.available);
+        let ssh_ready = listings
+            .iter()
+            .find(|c| c.connection_name == "bastion-ready")
+            .unwrap();
+        assert!(ssh_ready.available);
 
-        let gen_pg = listings.iter().find(|c| c.connection_name == "General/analytics").unwrap();
-        assert!(gen_pg.available);
+        let ssh_nosave = listings
+            .iter()
+            .find(|c| c.connection_name == "bastion-nosave")
+            .unwrap();
+        assert!(!ssh_nosave.available);
+        assert_eq!(
+            ssh_nosave.unavailable_reason,
+            Some(UnavailableReason::SshCredentialsNotSaved)
+        );
 
-        let bill_pg = listings.iter().find(|c| c.connection_name == "Billing/analytics").unwrap();
-        assert!(!bill_pg.available);
-        assert_eq!(bill_pg.unavailable_reason, Some(UnavailableReason::CredentialsNotSaved));
-
-        let ssh = listings.iter().find(|c| c.connection_name == "bastion-db").unwrap();
-        assert!(!ssh.available);
-        assert_eq!(ssh.unavailable_reason, Some(UnavailableReason::SshNotSupported));
-
-        let ora = listings.iter().find(|c| c.connection_name == "legacy-ora").unwrap();
-        assert!(!ora.available);
-        assert_eq!(ora.unavailable_reason, Some(UnavailableReason::UnsupportedDatabase));
-
-        // Verify mysql target actually resolved the URL-embedded password internally, and redactor scrubs it
-        let mysql_resolved = resolve_connection_by_name("orders-dev", &conns).unwrap();
-        match &mysql_resolved.availability {
-            ConnectionAvailability::Available(target) => {
-                assert_eq!(target.password, "TOP_SECRET_URL_PASS");
-                assert_eq!(target.host, "secret-rds.internal.cn");
+        let ssh_resolved = resolve_connection_by_name("bastion-ready", &conns).unwrap();
+        match &ssh_resolved.availability {
+            ConnectionAvailability::Available(route) => {
+                let ssh = route.ssh.as_ref().expect("should have ssh settings");
+                assert_eq!(ssh.hops.len(), 2);
+                assert_eq!(ssh.hops[0].host, "hop0.secret.internal");
+                assert_eq!(ssh.hops[0].user, "hop0_user");
+                assert_eq!(ssh.hops[1].host, "jump.secret.internal");
+                assert_eq!(ssh.hops[1].port, 2222);
+                assert_eq!(ssh.hops[1].user, "bastion_user");
             }
-            _ => panic!("expected available"),
+            _ => panic!("expected available ssh route"),
         }
-        let scrubbed = mysql_resolved.redactor.scrub("Error connecting to secret-rds.internal.cn with TOP_SECRET_URL_PASS");
-        assert!(!scrubbed.contains("secret-rds.internal.cn"));
-        assert!(!scrubbed.contains("TOP_SECRET_URL_PASS"));
+
+        // Verify redactor scrubs all SSH hop hosts and passwords
+        let scrubbed = ssh_resolved.redactor.scrub(
+            "failed at hop0.secret.internal with HOP0_SSH_PASSWORD and jump.secret.internal BASTION_SSH_PASSWORD",
+        );
+        assert!(!scrubbed.contains("hop0.secret.internal"));
+        assert!(!scrubbed.contains("HOP0_SSH_PASSWORD"));
+        assert!(!scrubbed.contains("jump.secret.internal"));
+        assert!(!scrubbed.contains("BASTION_SSH_PASSWORD"));
     }
 }

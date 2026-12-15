@@ -9,10 +9,12 @@ use serde_json::Value;
 
 use crate::dbeaver::workspace::{ConnectionAvailability, DbType, ResolvedConnection};
 use crate::guard::{GuardLayer, validate_read_only_sql};
+use crate::ssh::SshTunnel;
 
 #[derive(Debug, Clone, Copy)]
 pub struct QueryLimits {
     pub timeout: Duration,
+    pub ssh_connect_timeout: Duration,
     pub max_rows: usize,
     pub max_value_length: usize,
 }
@@ -67,13 +69,14 @@ pub enum ErrorKind {
 }
 
 /// Validate and execute a batch of read-only SQL statements on a resolved DBeaver connection.
+/// If SSH tunneling is configured, opens a per-call loopback tunnel and never falls back to direct connect.
 pub async fn execute_read_only_batch(
     conn: &ResolvedConnection,
     statements: &[String],
     limits: QueryLimits,
 ) -> Result<QueryResponse, String> {
-    let target = match &conn.availability {
-        ConnectionAvailability::Available(t) => t,
+    let route = match &conn.availability {
+        ConnectionAvailability::Available(r) => r,
         ConnectionAvailability::Unavailable(reason) => {
             return Err(format!(
                 "Connection '{}' is unavailable ({:?})",
@@ -82,7 +85,7 @@ pub async fn execute_read_only_batch(
         }
     };
 
-    // Layer 1 & Layer 2: validate each statement individually before touching the network.
+    // Layer 1 & Layer 2: validate each statement individually before opening SSH or DB connections.
     let validated: Vec<Result<String, StatementError>> = statements
         .iter()
         .map(|sql| {
@@ -94,22 +97,93 @@ pub async fn execute_read_only_batch(
         })
         .collect();
 
+    if validated.iter().all(Result::is_err) {
+        let results = validated
+            .into_iter()
+            .map(|r| StatementOutcome::Error(ErrorEnvelope { error: r.unwrap_err() }))
+            .collect();
+        return Ok(QueryResponse { results });
+    }
+
     let deadline = Instant::now() + limits.timeout;
+
+    // Open per-call SSH tunnel if configured; NEVER fall back to direct DB connection on SSH failure.
+    let mut active_tunnel: Option<SshTunnel> = None;
+    let effective_target = if let Some(ssh_settings) = &route.ssh {
+        let dest_host = ssh_settings
+            .remote_host
+            .as_deref()
+            .unwrap_or(&route.target.host);
+        let dest_port = ssh_settings.remote_port.unwrap_or(route.target.port);
+
+        match SshTunnel::open(
+            ssh_settings,
+            dest_host,
+            dest_port,
+            limits.ssh_connect_timeout,
+            deadline,
+        )
+        .await
+        {
+            Ok(tunnel) => {
+                let mut tunneled = route.target.clone();
+                tunneled.host = "127.0.0.1".to_string();
+                tunneled.port = tunnel.local_port();
+                active_tunnel = Some(tunnel);
+                tunneled
+            }
+            Err(ssh_err) => {
+                let kind = if ssh_err.is_timeout() {
+                    ErrorKind::Timeout
+                } else {
+                    ErrorKind::Connection
+                };
+                let msg = conn.redactor.scrub(&ssh_err.to_string());
+                let results = validated
+                    .into_iter()
+                    .map(|r| match r {
+                        Err(guard_err) => {
+                            StatementOutcome::Error(ErrorEnvelope { error: guard_err })
+                        }
+                        Ok(_) => StatementOutcome::Error(ErrorEnvelope {
+                            error: StatementError {
+                                kind,
+                                message: msg.clone(),
+                                rejected_by: None,
+                            },
+                        }),
+                    })
+                    .collect();
+                return Ok(QueryResponse { results });
+            }
+        }
+    } else {
+        route.target.clone()
+    };
 
     let results = match conn.db_type {
         DbType::Postgresql => {
-            postgres::execute_batch(target, &conn.redactor, &validated, limits, deadline).await
+            postgres::execute_batch(&effective_target, &conn.redactor, &validated, limits, deadline)
+                .await
         }
         DbType::Mysql => {
-            mysql::execute_batch(target, &conn.redactor, &validated, limits, deadline).await
+            mysql::execute_batch(&effective_target, &conn.redactor, &validated, limits, deadline)
+                .await
         }
         DbType::Unsupported => {
+            if let Some(tunnel) = active_tunnel {
+                tunnel.close().await;
+            }
             return Err(format!(
                 "Connection '{}' uses an unsupported database type",
                 conn.display_name
             ));
         }
     };
+
+    if let Some(tunnel) = active_tunnel {
+        tunnel.close().await;
+    }
 
     Ok(QueryResponse { results })
 }

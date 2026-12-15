@@ -77,6 +77,9 @@ impl Redactor {
         out = dbeaver_path_regex()
             .replace_all(&out, "[REDACTED_PATH]")
             .into_owned();
+        out = ssh_key_path_regex()
+            .replace_all(&out, "[REDACTED_PATH]")
+            .into_owned();
         out = ipv4_port_regex()
             .replace_all(&out, "[REDACTED_ADDR]")
             .into_owned();
@@ -119,6 +122,14 @@ fn dbeaver_path_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r#"(?i)(?:[a-z]:\\|/)[^\s"'<>]*?(?:DBeaverData|\.dbeaver)[^\s"'<>]*"#).unwrap()
+    })
+}
+
+fn ssh_key_path_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:[a-z]:\\|/)[^\s"'<>]*?(?:\.ssh|\.pem|\.ppk|id_rsa|id_ed25519|id_ecdsa)[^\s"'<>]*"#)
+            .unwrap()
     })
 }
 

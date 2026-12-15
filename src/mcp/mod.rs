@@ -7,8 +7,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use crate::config::AppConfig;
 use crate::db::{QueryLimits, execute_read_only_batch};
 use crate::dbeaver::workspace::{
-    ConnectionListing, load_connections, resolve_connection_by_name,
+    ConnectionListing, load_connections_with_agent, resolve_connection_by_name,
 };
+use crate::ssh::probe_agent_available;
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
     "2025-11-25",
@@ -247,7 +248,8 @@ async fn handle_tool_call(
 
     match tool_name {
         "list_available_connections" => {
-            let connections = load_connections(config);
+            let agent_available = probe_agent_available().await;
+            let connections = load_connections_with_agent(config, agent_available);
             let listings: Vec<ConnectionListing> =
                 connections.iter().map(|c| c.to_listing()).collect();
             let text = serde_json::to_string(&ConnectionsEnvelope {
@@ -311,12 +313,14 @@ async fn run_execute_query(
         ));
     }
 
-    let connections = load_connections(config);
+    let agent_available = probe_agent_available().await;
+    let connections = load_connections_with_agent(config, agent_available);
     let resolved = resolve_connection_by_name(&args.connection_name, &connections)
         .map_err(|e| e.to_string())?;
 
     let limits = QueryLimits {
         timeout: Duration::from_secs(timeout_secs),
+        ssh_connect_timeout: Duration::from_secs(config.ssh_connect_timeout_seconds),
         max_rows,
         max_value_length: config.max_value_length,
     };

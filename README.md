@@ -25,7 +25,7 @@ Inspired by [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp
 |---|---|---|---|
 | **PostgreSQL** | Supported | `rustls` (`sslmode=disable/allow/prefer/require/verify-ca/verify-full`) | Enforces `default_transaction_read_only=on`, `BEGIN TRANSACTION READ ONLY`, and `SET LOCAL statement_timeout` |
 | **MySQL / MariaDB** | Supported | `rustls` (`sslMode`, `useSSL`) | Enforces `SET SESSION TRANSACTION READ ONLY` and `START TRANSACTION READ ONLY`; automatically uses text protocol for `SHOW`/`DESCRIBE`/`EXPLAIN` (avoiding MySQL `ER_UNSUPPORTED_PS 1295`) |
-| **SSH Tunnel Connections** | Not yet supported | — | Reported as `SSH_NOT_SUPPORTED` without revealing any SSH host, user, or private key path |
+| **SSH Tunnel Connections** | Supported | Pure-Rust `russh` (`ring`) | Password, keyboard-interactive, private key (OpenSSH/PEM/PKCS#8/PuTTY `.ppk`, with or without passphrase), SSH agent (`SSH_AUTH_SOCK`, Windows OpenSSH Agent, Pageant), and multi-hop jump servers |
 | **Other Databases** | Not yet supported | — | Reported as `UNSUPPORTED_DATABASE` |
 
 ---
@@ -76,7 +76,17 @@ Every statement passes four independent layers before returning rows:
    - Every tool call opens a fresh connection, rolls back unconditionally after every statement, and closes the connection before returning.
    - Enforces whole-call timeout (default 30s), row limit (default 200, ceiling 5000), and per-cell truncation (default 65,536 chars or raw bytes before Base64 encoding).
 
-### 3. What This Does Not Cover
+### 3. Privacy-Safe SSH Tunnels
+
+Connections configured with DBeaver's SSH Tunnel tab work transparently:
+
+- **Authentication**: Password (with keyboard-interactive fallback), private key files or inline keys (OpenSSH ed25519/RSA/ECDSA, PEM, PKCS#8, and PuTTY `.ppk`, with or without passphrase), and SSH agents (`SSH_AUTH_SOCK`, Windows OpenSSH Authentication Agent `\\.\pipe\openssh-ssh-agent`, and Pageant).
+- **Multi-Hop Jump Servers**: Supports chained DBeaver jump servers in configured order (`jumpServer0`, `jumpServer1`, ... → final bastion → database).
+- **Loopback Isolation & No Fallback**: Each call opens a fresh tunnel bound strictly to `127.0.0.1` (ephemeral port) and tears it down before returning. An SSH-enabled connection **never** falls back to connecting directly.
+- **Zero-Leak SSH Errors**: SSH errors only identify the hop index (e.g., `SSH hop 1: authentication failed`)—bastion hosts, usernames, passwords, passphrases, and local private key paths are scrubbed and never sent to the LLM.
+- **Host Keys**: Matches DBeaver's default behavior (accepts SSH server host keys without interactive verification).
+
+### 4. What This Does Not Cover
 
 No application-layer guard replaces proper database access control:
 
@@ -176,7 +186,7 @@ Takes no arguments. Reads the DBeaver workspace dynamically on each call (no ser
 | `name` | Connection display name in DBeaver |
 | `dbType` | `postgresql`, `mysql`, or `unsupported` |
 | `available` | Whether the connection can be queried |
-| `unavailableReason` | Present only when unavailable: `CREDENTIALS_NOT_SAVED`, `UNSUPPORTED_DATABASE`, `SSH_NOT_SUPPORTED`, or `INVALID_CONFIGURATION` |
+| `unavailableReason` | Present only when unavailable: `CREDENTIALS_NOT_SAVED`, `UNSUPPORTED_DATABASE`, `SSH_CREDENTIALS_NOT_SAVED`, `SSH_KEY_NOT_FOUND`, `SSH_AGENT_NOT_FOUND`, or `INVALID_CONFIGURATION` |
 
 ### `execute_read_only_query`
 
@@ -223,6 +233,7 @@ Every option can be set via an environment variable or a `--key=value` CLI flag 
 | `DBEAVERMCP_QUERY_DEFAULT_MAX_ROWS` | `--dbeavermcp.query.default-max-rows` | `200` | Default `maxRows` when omitted |
 | `DBEAVERMCP_QUERY_MAX_ROWS_CEILING` | `--dbeavermcp.query.max-rows-ceiling` | `5000` | Maximum `maxRows` accepted |
 | `DBEAVERMCP_QUERY_TIMEOUT_SECONDS` | `--dbeavermcp.query.timeout-seconds` | `30` | Default and maximum whole-call timeout (seconds) |
+| `DBEAVERMCP_SSH_CONNECT_TIMEOUT_SECONDS` | `--dbeavermcp.ssh.connect-timeout-seconds` | `15` | Connect/auth timeout per SSH hop (seconds) |
 | `DBEAVERMCP_QUERY_MAX_STATEMENTS` | `--dbeavermcp.query.max-statements` | `50` | Maximum statements per call |
 | `DBEAVERMCP_QUERY_MAX_VALUE_LENGTH` | `--dbeavermcp.query.max-value-length` | `65536` | Max characters (or bytes before Base64) kept per cell |
 
@@ -249,10 +260,13 @@ dbeaver-mcp-rs/
 │   │   ├── postgres.rs       # Pure-Rust PostgreSQL read-only executor & value decoder
 │   │   ├── mysql.rs          # Pure-Rust MySQL read-only executor (with text-protocol fallback)
 │   │   └── value.rs          # Char/byte truncation & exact Decimal JSON formatting
+│   ├── ssh/
+│   │   └── mod.rs            # Pure-Rust single/multi-hop SSH tunnel (`127.0.0.1:0` forwarder)
 │   └── mcp/
 │       └── mod.rs            # MCP JSON-RPC 2.0 stdio transport & tool handlers
 └── tests/
-    └── mcp_privacy_e2e.rs    # Privacy zero-leak & real-binary stdio E2E test suite
+    ├── mcp_privacy_e2e.rs    # Privacy zero-leak & real-binary stdio E2E test suite
+    └── ssh_tunnel_e2e.rs     # In-process SSH single-hop & multi-hop forwarding E2E tests
 ```
 
 ---

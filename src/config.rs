@@ -11,6 +11,7 @@ pub struct AppConfig {
     pub timeout_seconds: u64,
     pub max_statements: usize,
     pub max_value_length: usize,
+    pub ssh_connect_timeout_seconds: u64,
     pub allowed_connections: Option<HashSet<String>>,
     pub denied_connections: HashSet<String>,
 }
@@ -24,6 +25,7 @@ impl Default for AppConfig {
             timeout_seconds: 30,
             max_statements: 50,
             max_value_length: 65536,
+            ssh_connect_timeout_seconds: 15,
             allowed_connections: None,
             denied_connections: HashSet::new(),
         }
@@ -79,6 +81,12 @@ impl AppConfig {
         {
             cfg.max_value_length = n;
         }
+        if let Ok(v) = env::var("DBEAVERMCP_SSH_CONNECT_TIMEOUT_SECONDS")
+            && let Ok(n) = v.trim().parse::<u64>()
+            && n >= 1
+        {
+            cfg.ssh_connect_timeout_seconds = n;
+        }
         if let Ok(v) = env::var("DBEAVERMCP_ALLOWED_CONNECTIONS")
             && !v.trim().is_empty()
         {
@@ -133,6 +141,13 @@ impl AppConfig {
                             && n >= 1
                         {
                             cfg.max_value_length = n;
+                        }
+                    }
+                    "--dbeavermcp.ssh.connect-timeout-seconds" => {
+                        if let Ok(n) = val.parse::<u64>()
+                            && n >= 1
+                        {
+                            cfg.ssh_connect_timeout_seconds = n;
                         }
                     }
                     "--allowed-connections" => {

@@ -5,6 +5,7 @@ use std::path::Path;
 use aes::Aes128;
 use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
 use serde::Deserialize;
+use serde_json::Value;
 use thiserror::Error;
 
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
@@ -29,7 +30,7 @@ pub enum CryptoError {
     InvalidJson,
 }
 
-/// Credentials decrypted in memory; Debug intentionally redacts all fields.
+/// Database credentials decrypted in memory; Debug intentionally redacts all fields.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Credentials {
     pub user: String,
@@ -45,22 +46,65 @@ impl fmt::Debug for Credentials {
     }
 }
 
-#[derive(Debug, Deserialize)]
-pub struct AuthConnectionData {
-    #[serde(rename = "#connection")]
-    pub connection: Option<AuthConnection>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct AuthConnection {
-    #[serde(default)]
+/// SSH tunnel secrets decrypted from `network/ssh_tunnel` in `credentials-config.json`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SshTunnelSecrets {
     pub user: Option<String>,
-    #[serde(default)]
     pub password: Option<String>,
+    pub key_value: Option<String>,
+    pub jump_passwords: HashMap<usize, String>,
 }
 
-/// Decrypt a DBeaver `credentials-config.json` file into a map of connection ID -> credentials.
-pub fn decrypt_credentials_file(path: &Path) -> Result<HashMap<String, Credentials>, CryptoError> {
+impl fmt::Debug for SshTunnelSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshTunnelSecrets")
+            .field("user", &"[REDACTED]")
+            .field("password", &"[REDACTED]")
+            .field("key_value", &"[REDACTED]")
+            .field("jump_passwords_count", &self.jump_passwords.len())
+            .finish()
+    }
+}
+
+/// All decrypted secrets for a single DBeaver connection ID.
+#[derive(Clone, Default, Debug)]
+pub struct ConnectionSecrets {
+    pub connection: Option<Credentials>,
+    pub ssh_tunnel: Option<SshTunnelSecrets>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAuthConnectionData {
+    #[serde(rename = "#connection")]
+    connection: Option<RawAuthConnection>,
+    #[serde(rename = "network/ssh_tunnel")]
+    ssh_tunnel: Option<RawAuthSshTunnel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAuthConnection {
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAuthSshTunnel {
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default, rename = "keyValue")]
+    key_value: Option<String>,
+    #[serde(flatten)]
+    extra: HashMap<String, Value>,
+}
+
+/// Decrypt a DBeaver `credentials-config.json` file into a map of connection ID -> secrets.
+pub fn decrypt_credentials_file(
+    path: &Path,
+) -> Result<HashMap<String, ConnectionSecrets>, CryptoError> {
     let ciphertext = std::fs::read(path).map_err(|_| CryptoError::Io)?;
     decrypt_credentials_bytes(&ciphertext)
 }
@@ -68,7 +112,7 @@ pub fn decrypt_credentials_file(path: &Path) -> Result<HashMap<String, Credentia
 /// Decrypt raw bytes from a DBeaver `credentials-config.json`.
 pub fn decrypt_credentials_bytes(
     ciphertext: &[u8],
-) -> Result<HashMap<String, Credentials>, CryptoError> {
+) -> Result<HashMap<String, ConnectionSecrets>, CryptoError> {
     let key = hex::decode(DEFAULT_KEY_HEX).expect("valid static hex key");
     let iv = hex::decode(DEFAULT_IV_HEX).expect("valid static hex iv");
 
@@ -87,23 +131,54 @@ pub fn decrypt_credentials_bytes(
         .map_err(|_| CryptoError::InvalidUtf8)?
         .trim();
 
-    let raw_map: HashMap<String, AuthConnectionData> =
+    let raw_map: HashMap<String, RawAuthConnectionData> =
         serde_json::from_str(json_text).map_err(|_| CryptoError::InvalidJson)?;
 
     let mut result = HashMap::with_capacity(raw_map.len());
     for (id, data) in raw_map {
-        if let Some(conn) = data.connection {
-            result.insert(
-                id,
-                Credentials {
-                    user: conn.user.unwrap_or_default(),
-                    password: conn.password.unwrap_or_default(),
-                },
-            );
-        }
+        let connection = data.connection.map(|c| Credentials {
+            user: c.user.unwrap_or_default(),
+            password: c.password.unwrap_or_default(),
+        });
+
+        let ssh_tunnel = data.ssh_tunnel.map(|s| {
+            let mut jump_passwords = HashMap::new();
+            for (k, v) in s.extra {
+                if let Some(idx) = parse_jump_password_key(&k) {
+                    let val_str = match v {
+                        Value::String(st) => Some(st),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    };
+                    if let Some(pass) = val_str {
+                        jump_passwords.insert(idx, pass);
+                    }
+                }
+            }
+            SshTunnelSecrets {
+                user: s.user,
+                password: s.password,
+                key_value: s.key_value,
+                jump_passwords,
+            }
+        });
+
+        result.insert(
+            id,
+            ConnectionSecrets {
+                connection,
+                ssh_tunnel,
+            },
+        );
     }
 
     Ok(result)
+}
+
+fn parse_jump_password_key(key: &str) -> Option<usize> {
+    let rest = key.strip_prefix("jumpServer")?;
+    let idx_str = rest.strip_suffix(".password")?;
+    idx_str.parse::<usize>().ok()
 }
 
 /// Encrypt a JSON string into DBeaver's `credentials-config.json` format (for testing).
@@ -133,12 +208,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_trip_encrypt_and_decrypt_credentials() {
+    fn round_trip_encrypt_and_decrypt_credentials_with_ssh_and_jumps() {
         let json = r##"{
             "conn-1": {
                 "#connection": {
                     "user": "readonly_user",
                     "password": "s3cr3t!Password"
+                },
+                "network/ssh_tunnel": {
+                    "user": "bastion_user",
+                    "password": "ssh_final_password",
+                    "jumpServer0.password": "jump0_secret",
+                    "jumpServer1.password": "jump1_secret"
                 }
             },
             "conn-2": {
@@ -153,14 +234,38 @@ mod tests {
 
         let map = decrypt_credentials_bytes(&encrypted).expect("decrypt should succeed");
         assert_eq!(map.len(), 2);
-        assert_eq!(map["conn-1"].user, "readonly_user");
-        assert_eq!(map["conn-1"].password, "s3cr3t!Password");
-        assert_eq!(map["conn-2"].user, "pg_user");
-        assert_eq!(map["conn-2"].password, "");
+
+        let c1 = map["conn-1"].connection.as_ref().unwrap();
+        assert_eq!(c1.user, "readonly_user");
+        assert_eq!(c1.password, "s3cr3t!Password");
+
+        let ssh1 = map["conn-1"].ssh_tunnel.as_ref().unwrap();
+        assert_eq!(ssh1.user.as_deref(), Some("bastion_user"));
+        assert_eq!(ssh1.password.as_deref(), Some("ssh_final_password"));
+        assert_eq!(
+            ssh1.jump_passwords.get(&0).map(String::as_str),
+            Some("jump0_secret")
+        );
+        assert_eq!(
+            ssh1.jump_passwords.get(&1).map(String::as_str),
+            Some("jump1_secret")
+        );
+
+        let c2 = map["conn-2"].connection.as_ref().unwrap();
+        assert_eq!(c2.user, "pg_user");
+        assert_eq!(c2.password, "");
 
         let debug_str = format!("{:?}", map["conn-1"]);
-        assert!(!debug_str.contains("readonly_user"));
-        assert!(!debug_str.contains("s3cr3t!Password"));
+        for secret in [
+            "readonly_user",
+            "s3cr3t!Password",
+            "bastion_user",
+            "ssh_final_password",
+            "jump0_secret",
+            "jump1_secret",
+        ] {
+            assert!(!debug_str.contains(secret), "Debug leaked '{secret}'");
+        }
         assert!(debug_str.contains("[REDACTED]"));
     }
 

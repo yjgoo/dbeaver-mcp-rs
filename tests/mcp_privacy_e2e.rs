@@ -48,9 +48,11 @@ fn create_synthetic_workspace() -> TempDir {
                     "handlers": {
                         "ssh_tunnel": {
                             "enabled": true,
+                            "save-password": true,
                             "properties": {
-                                "host": "bastion.corp.local",
-                                "user": "ops_ssh"
+                                "host": "127.0.0.1",
+                                "port": 1,
+                                "authType": "PASSWORD"
                             }
                         }
                     }
@@ -71,6 +73,16 @@ fn create_synthetic_workspace() -> TempDir {
             "#connection": {
                 "user": "",
                 "password": ""
+            }
+        },
+        "pg-ssh": {
+            "#connection": {
+                "user": "pg_ssh_user",
+                "password": "PgSshDbPassword!88"
+            },
+            "network/ssh_tunnel": {
+                "user": "ops_ssh",
+                "password": "BastionSecretPassword!99"
             }
         }
     }"##;
@@ -245,7 +257,40 @@ async fn mcp_protocol_and_strict_privacy_guarantees() {
         );
     }
 
-    // 7. Allowlist / denylist filtering works properly
+    // 7. SSH connection failure must NEVER fall back to direct connect and must NOT leak SSH secrets
+    let ssh_fail_req = json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "name": "execute_read_only_query",
+            "arguments": {
+                "connectionName": "ssh-only-db",
+                "statements": ["SELECT 1"],
+                "timeoutInSeconds": 2
+            }
+        }
+    });
+    let ssh_fail_resp = handle_raw_message(&ssh_fail_req.to_string(), &cfg)
+        .await
+        .unwrap();
+    let ssh_fail_wire = ssh_fail_resp.to_string();
+    assert!(ssh_fail_wire.contains("SSH hop 1"));
+    for secret in [
+        "10.8.8.8",
+        "secret_db",
+        "ops_ssh",
+        "BastionSecretPassword!99",
+        "PgSshDbPassword!88",
+        "127.0.0.1",
+    ] {
+        assert!(
+            !ssh_fail_wire.contains(secret),
+            "PRIVACY VIOLATION: leaked '{secret}' in SSH error:\n{ssh_fail_wire}"
+        );
+    }
+
+    // 8. Allowlist / denylist filtering works properly
     cfg.allowed_connections = Some(["shop-mysql".to_string()].into_iter().collect());
     let filtered_resp = handle_raw_message(&list_req.to_string(), &cfg)
         .await

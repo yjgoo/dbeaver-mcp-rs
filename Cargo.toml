@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Async runtime
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "time", "sync", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "time", "sync", "fs"] }
 futures-util = "0.3"
 
 # Serialization & data types
@@ -52,8 +52,24 @@ regex = "1"
 thiserror = "2"
 dirs = "6"
 
+# Pure-Rust async SSH client & port forwarding (using ring, no OpenSSL/NASM)
+russh = { version = "0.66", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1"
+] }
+
 [dev-dependencies]
 tempfile = "3"
+rand = "0.10"
 
 [profile.release]
 lto = "thin"
