@@ -74,6 +74,9 @@ impl Redactor {
         out = pg_user_regex()
             .replace_all(&out, "for user \"[REDACTED]\"")
             .into_owned();
+        out = mssql_user_regex()
+            .replace_all(&out, "for user '[REDACTED]'")
+            .into_owned();
         out = dbeaver_path_regex()
             .replace_all(&out, "[REDACTED_PATH]")
             .into_owned();
@@ -96,7 +99,10 @@ fn jdbc_url_regex() -> &'static Regex {
 fn native_url_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(?:postgres(?:ql)?|mysql|mariadb|oracle|sqlite)://[^\s"'<>)]+"#).unwrap()
+        Regex::new(
+            r#"(?i)(?:postgres(?:ql)?|mysql|mariadb|oracle|sqlite|sqlserver|mssql|clickhouse|dm|kingbase\d*|oceanbase|db2|firebird(?:sql)?|snowflake|duckdb|trino|presto|hive2?)://[^\s"'<>)]+"#,
+        )
+        .unwrap()
     })
 }
 
@@ -116,6 +122,11 @@ fn mysql_user_host_regex() -> &'static Regex {
 fn pg_user_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r#"(?i)for user "[^"]*""#).unwrap())
+}
+
+fn mssql_user_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)for user '[^']*'"#).unwrap())
 }
 
 fn dbeaver_path_regex() -> &'static Regex {

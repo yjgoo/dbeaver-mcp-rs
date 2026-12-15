@@ -2,9 +2,9 @@
 
 **English** | [Español](README.es.md) | [简体中文](README.zh-CN.md)
 
-> **`rs` = Rust & Security** — A privacy-first, pure-Rust [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that lets AI tools run strictly **read-only SQL** against your local [DBeaver](https://dbeaver.io/) PostgreSQL, MySQL, and Oracle connections (including multi-hop SSH tunnels) **without exposing connection URLs, credentials, or sensitive PII/secrets in query results to the LLM**.
+> **`rs` = Rust & Security** — A privacy-first, Rust-powered [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that lets AI tools run strictly **read-only SQL** against your local [DBeaver](https://dbeaver.io/) connections — **natively** for PostgreSQL, MySQL/MariaDB, Oracle, SQL Server, and SQLite, plus a **Generic JDBC Bridge** for ClickHouse, Snowflake, DuckDB, IBM DB2, Firebird, Trino, and other DBeaver-supported databases (including multi-hop SSH tunnels) — **without exposing connection URLs, credentials, or sensitive PII/secrets in query results to the LLM**.
 
-Inspired by [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp), rebuilt from scratch in Rust: a single standalone native executable with instant cold start, zero JVM/OCI/Instant Client dependencies, and privacy enforced across connection listings, error redaction, and query-result masking.
+Inspired by [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp), rebuilt from scratch in Rust with a hybrid architecture: native pure-Rust drivers for the top 5 databases with instant cold start and zero JVM/OCI overhead, plus an embedded 15 KB zero-dependency JDBC micro-worker that reuses DBeaver's bundled JRE and `drivers.xml` JARs on demand while keeping Rust as the sole security and privacy gateway.
 
 ---
 
@@ -30,19 +30,21 @@ The agent will download the matching prebuilt binary from [Releases](https://git
 | **Credential Handling** | Decrypts saved credentials file | Decrypts `credentials-config.json` (AES-128-CBC) strictly in memory and resolves URL-embedded credentials seamlessly; custom `Debug` impls redact all sensitive fields (`[REDACTED]`) with zero credential logging |
 | **Read-Only Guardrails** | 4-layer read-only protection | Full **4-layer read-only protection** plus blocking MySQL `/*!...*/` executable comments, `INTO OUTFILE/DUMPFILE`, `:=` session variable assignment, `SHOW VARIABLES`, and 100+ dangerous functions |
 | **Access Scoping** | Exposes every connection in the workspace | Optional `DBEAVERMCP_ALLOWED_CONNECTIONS` / `DBEAVERMCP_DENIED_CONNECTIONS` allowlist and denylist filtering |
-| **Runtime Footprint** | ~90 MB bundle (with JRE), 256 MB default heap cap | **Single standalone native binary (~16 MB)**, pure Rust (no JVM, no Oracle Instant Client / OCI required) |
+| **Runtime Footprint** | ~90 MB bundle (with JRE), 256 MB default heap cap | **Single standalone native binary (~20 MB)** — zero JVM needed for PostgreSQL/MySQL/Oracle/SQL Server/SQLite; reuses DBeaver's existing bundled JRE on demand only for other JDBC databases |
 
 ---
 
 ## Supported Databases
 
-| Database | Status | TLS | Notes |
+| Database | Engine | TLS | Notes |
 |---|---|---|---|
-| **PostgreSQL** | Supported | `rustls` (`sslmode=disable/allow/prefer/require/verify-ca/verify-full`) | Enforces `default_transaction_read_only=on`, `BEGIN TRANSACTION READ ONLY`, and `SET LOCAL statement_timeout` |
-| **MySQL / MariaDB** | Supported | `rustls` (`sslMode`, `useSSL`) | Enforces `SET SESSION TRANSACTION READ ONLY` and `START TRANSACTION READ ONLY`; automatically uses text protocol for `SHOW`/`DESCRIBE`/`EXPLAIN` (avoiding MySQL `ER_UNSUPPORTED_PS 1295`) |
-| **Oracle** | Supported | `rustls` (`TCPS` / `ssl=true`) | Pure-Rust TNS/TTC thin driver (`oracle-rs`, **no Oracle Instant Client / OCI needed**); supports Service Name, SID, and TNS descriptors; enforces `SET TRANSACTION READ ONLY`, bounded LOB reads, and `ROLLBACK` |
-| **SSH Tunnel Connections** | Supported | Pure-Rust `russh` (`ring`) | Password, keyboard-interactive, private key (OpenSSH/PEM/PKCS#8/PuTTY `.ppk`, with or without passphrase), SSH agent (`SSH_AUTH_SOCK`, Windows OpenSSH Agent, Pageant), and multi-hop jump servers |
-| **Other Databases** | Not yet supported | — | Reported as `UNSUPPORTED_DATABASE` |
+| **PostgreSQL** | **Native Rust** (`sqlx`) | `rustls` (`sslmode=disable/allow/prefer/require/verify-ca/verify-full`) | Enforces `default_transaction_read_only=on`, `BEGIN TRANSACTION READ ONLY`, and `SET LOCAL statement_timeout` |
+| **MySQL / MariaDB** | **Native Rust** (`sqlx`) | `rustls` (`sslMode`, `useSSL`) | Enforces `SET SESSION TRANSACTION READ ONLY` and `START TRANSACTION READ ONLY`; automatically uses text protocol for `SHOW`/`DESCRIBE`/`EXPLAIN` (avoiding MySQL `ER_UNSUPPORTED_PS 1295`) |
+| **Oracle** | **Native Rust** (`oracle-rs`) | `rustls` (`TCPS` / `ssl=true`) | Pure-Rust TNS/TTC thin driver (**no Oracle Instant Client / OCI needed**); supports Service Name, SID, and TNS descriptors; enforces `SET TRANSACTION READ ONLY`, bounded LOB reads, and `ROLLBACK` |
+| **SQL Server** | **Native Rust** (`tiberius`) | `rustls` (TDS 7.4 / TDS 8.0 `encrypt=strict`, `trustServerCertificate`) | Pure-Rust TDS driver; sets `ApplicationIntent=ReadOnly`, `SET ROWCOUNT`, `BEGIN TRANSACTION` + `ROLLBACK`, and supports named instances (`host\SQLEXPRESS`) & `jtds` URLs |
+| **SQLite** | **Native Rust** (`sqlx`) | Local file | Opens with OS-level `SQLITE_OPEN_READONLY` + `PRAGMA query_only = ON` + `BEGIN`/`ROLLBACK`; no saved password required; local file paths never leave the server |
+| **Other DBeaver JDBC Databases** *(ClickHouse, Snowflake, DuckDB, IBM DB2, Firebird, Trino, Hive, etc.)* | **Generic JDBC Bridge** *(Hybrid)* | Managed by JDBC driver | Reuses DBeaver's bundled JRE + `drivers.xml` JARs (or drop-in `databases/<provider>/` JARs + declarative `dialect.json`); Rust enforces all SQL guardrails, SSH tunnels, error redaction, and PII masking |
+| **SSH Tunnel Connections** | **Native Rust** (`russh`) | Pure-Rust `russh` (`ring`) | Works across both native and JDBC connections: password, `keyboard-interactive`, private keys (OpenSSH/PEM/PKCS#8/PuTTY `.ppk`), SSH agents (`SSH_AUTH_SOCK`, Windows OpenSSH Agent, Pageant), and multi-hop jump servers |
 
 ---
 
@@ -79,22 +81,44 @@ Every statement passes four independent layers before returning rows:
    - Rejects unterminated strings/identifiers/comments, nested block comments (`/* /* ... */ */`), `//` ambiguity, and MySQL executable conditional comments (`/*!50000 ... */`).
    - Requires the leading keyword to be one of `SELECT`, `WITH`, `EXPLAIN`, `SHOW`, `VALUES`, `DESCRIBE`, or `DESC`.
 2. **AST Syntax Guard (`sqlparser`)**:
-   - Parses with `PostgreSqlDialect` or `MySqlDialect` and recursively inspects the entire AST.
+   - Parses with dialect-aware parsers (`PostgreSqlDialect`, `MySqlDialect`, `MsSqlDialect`, `SQLiteDialect`, or `GenericDialect`) and recursively inspects statements, expressions, and table-valued functions.
    - Blocks all DML/DDL/transaction/permission/session statements and data-modifying CTEs (e.g., `WITH d AS (DELETE ... RETURNING *) SELECT * FROM d`).
-   - Blocks locking clauses (`FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`), `SELECT ... INTO` / `INTO OUTFILE` / `INTO DUMPFILE`, MySQL `:=` variable assignment, `NEXTVAL`, and `SHOW VARIABLES`.
-   - Blocks dialect-specific dangerous functions (including schema-qualified calls like `pg_catalog.pg_read_file`):
+   - Blocks locking clauses (`FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`), T-SQL table lock hints (`WITH (UPDLOCK / XLOCK / HOLDLOCK / TABLOCKX / SERIALIZABLE)`), `SELECT ... INTO` / `INTO OUTFILE` / `INTO DUMPFILE`, MySQL `:=` variable assignment, `NEXTVAL`, and `SHOW VARIABLES`.
+   - Blocks dialect-specific dangerous scalar & table-valued functions (including schema-qualified calls like `pg_catalog.pg_read_file`):
      - **PostgreSQL**: 100+ functions including `pg_read_file`, `pg_terminate_backend`, `dblink*`, `lo_*`, `set_config`, `current_setting`, `pg_advisory_lock*`, `query_to_xml*`, `pg_sleep*`, `nextval`, and `setval`.
      - **MySQL**: `load_file`, `get_lock`, `release_lock`, `release_all_locks`, `is_free_lock`, `is_used_lock`, `sleep`, `benchmark`, `sys_exec`, `sys_eval`, and GTID/replication wait functions.
      - **Oracle**: 60+ dangerous packages and functions including `utl_http.*`, `utl_tcp.*`, `utl_smtp.*`, `utl_file.*`, `utl_inaddr.*`, `dbms_sql.*`, `dbms_xmlgen.*`, `dbms_xmlstore.*`, `dbms_lock.*`, `dbms_pipe.*`, `dbms_aq.*`, `dbms_ldap.*`, `dbms_java.*`, `dbms_cloud.*`, `apex_web_service.*`, `bfilename`, and `httpuritype`.
+     - **SQL Server**: `OPENROWSET`, `OPENDATASOURCE`, `OPENQUERY`, `xp_*`, `sp_oa*`, `sp_configure`, `sp_executesql`, `fn_dblog`, `fn_get_audit_file`, `fn_xe_file_target_read_file`, and `WAITFOR`.
+     - **SQLite**: `load_extension`, `fts3_tokenizer`, `readfile`, `writefile`, `edit`, and `sqlar_*` (plus `PRAGMA` / `ATTACH` / `VACUUM` rejected at Layer 1).
+     - **Generic JDBC**: Baseline cross-DB denylist + built-in ClickHouse (`url`/`s3`/`remote`/`file`/`executable`) & DuckDB (`read_csv`/`read_parquet`/`read_json`/`glob`/`http_get`) guards + custom `forbiddenFunctions` from `dialect.json`.
 3. **Database-Level Read-Only Enforcement**:
    - **PostgreSQL**: Startup option `default_transaction_read_only=on`, per-statement `BEGIN TRANSACTION READ ONLY`, and `SET LOCAL statement_timeout`.
    - **MySQL**: Session-level `SET SESSION TRANSACTION READ ONLY`, per-statement `START TRANSACTION READ ONLY`, and best-effort `SET SESSION max_execution_time`.
    - **Oracle**: Per-statement `SET TRANSACTION READ ONLY` (plus `q'[...]'` alternative quote support in the lexical guard and bounded LOB reads).
+   - **SQL Server**: TDS `ApplicationIntent=ReadOnly`, explicit `BEGIN TRANSACTION`, and server-side `SET ROWCOUNT <maxRows+1>`.
+   - **SQLite**: OS/library-level `SQLITE_OPEN_READONLY` (`read_only(true)`, `create_if_missing(false)`) plus `PRAGMA query_only = ON`.
+   - **Generic JDBC Bridge**: `conn.setReadOnly(true)`, `conn.setAutoCommit(false)`, optional `readOnlyTransactionSql` from `dialect.json`, `stmt.setMaxRows`, `stmt.setQueryTimeout`, and bounded `Blob`/`Clob` streaming.
 4. **Mandatory Rollback & Resource Bounds**:
    - Every tool call opens a fresh connection, rolls back unconditionally after every statement, and closes the connection before returning.
    - Enforces whole-call timeout (default 30s), row limit (default 200, ceiling 5000), and per-cell truncation (default 65,536 chars or raw bytes before Base64 encoding).
 
-### 3. Privacy-Safe SSH Tunnels
+### 3. Generic JDBC Bridge & Drop-in `databases/` Extensions
+
+For databases beyond the 5 native Rust engines, `dbeaver-mcp-rs` runs an embedded 15 KB zero-dependency Java 17+ micro-worker (`jdbc-bridge.jar`) on demand:
+
+- **Zero Extra Install**: Automatically locates DBeaver's bundled JRE (falling back to `JAVA_HOME` / `PATH`) and reads JDBC driver JAR paths from DBeaver's `drivers.xml` (`${drivers_home}` / `${dbeaver_home}`).
+- **Strict Secret Isolation**: JDBC URLs and credentials are sent strictly over **stdin JSON pipe** (never CLI flags or environment variables). All errors are scrubbed by Rust's `Redactor`, and all returned rows pass through Rust's `DataMasker`.
+- **Optional Drop-in Overrides (`databases/`)**: Place custom JDBC JARs and a strictly **declarative** `dialect.json` (no Groovy or arbitrary code execution) in `<exe_dir>/databases/<provider>/` or `<exe_dir>/databases/<provider>/<driver>/` (or set `DBEAVERMCP_DATABASES_DIR`):
+  ```json
+  {
+    "driverClass": "com.clickhouse.jdbc.ClickHouseDriver",
+    "forbiddenFunctions": ["my_internal_udf"],
+    "readOnlyTransactionSql": "SET TRANSACTION READ ONLY",
+    "connectionProperties": { "socket_timeout": "15000" }
+  }
+  ```
+
+### 4. Privacy-Safe SSH Tunnels
 
 Connections configured with DBeaver's SSH Tunnel tab work transparently:
 
@@ -104,7 +128,7 @@ Connections configured with DBeaver's SSH Tunnel tab work transparently:
 - **Zero-Leak SSH Errors**: SSH errors only identify the hop index (e.g., `SSH hop 1: authentication failed`)—bastion hosts, usernames, passwords, passphrases, and local private key paths are scrubbed and never sent to the LLM.
 - **Host Keys**: Matches DBeaver's default behavior (accepts SSH server host keys without interactive verification).
 
-### 4. Automatic Sensitive Data Masking (Query Results)
+### 5. Automatic Sensitive Data Masking (Query Results)
 
 Enabled by default (`DBEAVERMCP_MASKING_MODE=standard`), every cell returned by `execute_read_only_query` passes through a two-layer masking engine before leaving the process:
 
@@ -126,7 +150,7 @@ Enabled by default (`DBEAVERMCP_MASKING_MODE=standard`), every cell returned by 
   - `off`: disables result-set masking
   - Customize with `DBEAVERMCP_MASKING_EXTRA_COLUMNS`, `DBEAVERMCP_MASKING_ALLOW_COLUMNS`, and `DBEAVERMCP_MASKING_EXTRA_REGEX`. When masking modifies cells, the result includes `"maskedValues": <count>`.
 
-### 5. What This Does Not Cover
+### 6. What This Does Not Cover
 
 No application-layer guard replaces proper database access control:
 
@@ -176,8 +200,8 @@ Output binary:
 GitHub Actions automatically tests on Windows, Linux, and macOS, builds all 4 release archives, generates `SHA256SUMS.txt`, and publishes a GitHub Release whenever a semver tag (`v*`) is pushed:
 
 ```bash
-git tag -a v0.2.0 -m "Release v0.2.0"
-git push origin v0.2.0
+git tag -a v0.4.0 -m "Release v0.4.0"
+git push origin v0.4.0
 ```
 
 You can also trigger the **Release** workflow manually from the repository's **Actions** tab (`workflow_dispatch`).
@@ -256,9 +280,9 @@ Takes no arguments. Reads the DBeaver workspace dynamically on each call (no ser
 | `connectionName` | Unique identifier to pass to `execute_read_only_query` |
 | `project` | DBeaver project name |
 | `name` | Connection display name in DBeaver |
-| `dbType` | `postgresql`, `mysql`, `oracle`, or `unsupported` |
+| `dbType` | `postgresql`, `mysql`, `oracle`, `sqlserver`, `sqlite`, `jdbc`, or `unsupported` |
 | `available` | Whether the connection can be queried |
-| `unavailableReason` | Present only when unavailable: `CREDENTIALS_NOT_SAVED`, `UNSUPPORTED_DATABASE`, `SSH_CREDENTIALS_NOT_SAVED`, `SSH_KEY_NOT_FOUND`, `SSH_AGENT_NOT_FOUND`, or `INVALID_CONFIGURATION` |
+| `unavailableReason` | Present only when unavailable: `CREDENTIALS_NOT_SAVED`, `UNSUPPORTED_DATABASE`, `DRIVER_NOT_FOUND`, `JAVA_NOT_FOUND`, `SSH_CREDENTIALS_NOT_SAVED`, `SSH_KEY_NOT_FOUND`, `SSH_AGENT_NOT_FOUND`, or `INVALID_CONFIGURATION` |
 
 ### `execute_read_only_query`
 
@@ -316,6 +340,12 @@ Every option can be set via an environment variable or a `--key=value` CLI flag 
 | `DBEAVERMCP_MASKING_EXTRA_REGEX` | `--dbeavermcp.masking.extra-regex` / `--masking-extra-regex` | *(empty)* | Custom regex pattern(s) (separated by `;;`) to redact in string values |
 | `DBEAVERMCP_QUERY_MAX_STATEMENTS` | `--dbeavermcp.query.max-statements` | `50` | Maximum statements per call |
 | `DBEAVERMCP_QUERY_MAX_VALUE_LENGTH` | `--dbeavermcp.query.max-value-length` | `65536` | Max characters (or bytes before Base64) kept per cell |
+| `DBEAVERMCP_JDBC_BRIDGE_ENABLED` | `--dbeavermcp.jdbc.enabled` / `--jdbc-bridge-enabled` | `true` | Enable (`true`) or disable (`false`) the Generic JDBC Bridge for non-native databases |
+| `DBEAVERMCP_DBEAVER_HOME` | `--dbeavermcp.dbeaver.home` / `--dbeaver-home` | *(auto-detected)* | Override DBeaver install directory (used for `${dbeaver_home}` and bundled JRE lookup) |
+| `DBEAVERMCP_DBEAVER_DRIVERS_HOME` | `--dbeavermcp.dbeaver.drivers-home` / `--dbeaver-drivers-home` | Standard DBeaver `drivers` dir | Override `${drivers_home}` where DBeaver stores downloaded JDBC driver JARs |
+| `DBEAVERMCP_DBEAVER_DRIVERS_FILE` | `--dbeavermcp.dbeaver.drivers-file` / `--dbeaver-drivers-file` | `<workspace>/.metadata/.config/drivers.xml` | Override path to DBeaver's `drivers.xml` |
+| `DBEAVERMCP_JAVA_PATH` | `--dbeavermcp.java.path` / `--java-path` | *(DBeaver JRE → `JAVA_HOME` → `PATH`)* | Override Java runtime executable used by the Generic JDBC Bridge |
+| `DBEAVERMCP_DATABASES_DIR` | `--dbeavermcp.databases-dir` / `--databases-dir` | `<exe_dir>/databases` | Optional drop-in directory for `<provider>[/<driver>]/` JARs and declarative `dialect.json` |
 
 ---
 
@@ -330,29 +360,37 @@ dbeaver-mcp-rs/
 ├── README.md                 # English documentation
 ├── README.es.md              # Spanish documentation
 ├── README.zh-CN.md           # Simplified Chinese documentation
+├── jdbc-bridge/
+│   ├── JdbcBridge.java       # Zero-dependency Java 17+ JDBC micro-worker source
+│   └── jdbc-bridge.jar       # Precompiled 15 KB worker embedded into the Rust binary
 ├── src/
 │   ├── main.rs               # Entrypoint: loads config and runs the MCP stdio server
-│   ├── config.rs             # Env var / CLI flag parsing, allowlist/denylist & masking config
+│   ├── config.rs             # Env var / CLI flag parsing, allowlist/denylist, masking & JDBC config
 │   ├── masking.rs            # Query-result sensitive data masker (column + value + JSON rules)
 │   ├── redact.rs             # Error secret redactor (URLs, passwords, hosts, IPs, local paths)
 │   ├── dbeaver/
 │   │   ├── crypto.rs         # DBeaver credentials-config.json AES-128-CBC decryption
-│   │   ├── url.rs            # PostgreSQL / MySQL JDBC URL parser & SSL mode mapping
+│   │   ├── drivers.rs        # DBeaver drivers.xml parser, JRE auto-discovery & dialect.json loader
+│   │   ├── url.rs            # PostgreSQL / MySQL / Oracle / SQL Server / SQLite URL parser
 │   │   └── workspace.rs      # Multi-project scanner, disambiguation & privacy-safe listings
 │   ├── guard/
-│   │   ├── lexical.rs        # Layer 1 lexical scanner (single-statement & comment guard)
-│   │   ├── syntax.rs         # Layer 2 sqlparser AST read-only visitor
-│   │   └── dialects.rs       # PostgreSQL / MySQL forbidden function registries
+│   │   ├── lexical.rs        # Layer 1 lexical scanner (single-statement, comments, q-quotes, [idents])
+│   │   ├── syntax.rs         # Layer 2 sqlparser AST visitor (queries, table-valued funcs, lock hints)
+│   │   └── dialects.rs       # Per-dialect forbidden function registries
 │   ├── db/
 │   │   ├── postgres.rs       # Pure-Rust PostgreSQL read-only executor & value decoder
 │   │   ├── mysql.rs          # Pure-Rust MySQL read-only executor (with text-protocol fallback)
 │   │   ├── oracle.rs         # Pure-Rust Oracle read-only executor (Service Name / SID / TNS, bounded LOBs)
+│   │   ├── sqlserver.rs      # Pure-Rust SQL Server read-only executor (TDS 7.4/8.0, ApplicationIntent=ReadOnly)
+│   │   ├── sqlite.rs         # Native SQLite read-only executor (SQLITE_OPEN_READONLY + PRAGMA query_only)
+│   │   ├── jdbc.rs           # Generic JDBC Bridge runner (stdin JSON pipe + timeout + redaction)
 │   │   └── value.rs          # Char/byte truncation & exact Decimal JSON formatting
 │   ├── ssh/
 │   │   └── mod.rs            # Pure-Rust single/multi-hop SSH tunnel (`127.0.0.1:0` forwarder)
 │   └── mcp/
 │       └── mod.rs            # MCP JSON-RPC 2.0 stdio transport & tool handlers
 └── tests/
+    ├── engines_e2e.rs        # Native SQLite, SQL Server & real JVM JDBC Bridge E2E tests
     ├── mcp_privacy_e2e.rs    # Privacy zero-leak & real-binary stdio E2E test suite
     └── ssh_tunnel_e2e.rs     # In-process SSH single-hop & multi-hop forwarding E2E tests
 ```

@@ -2,9 +2,11 @@ use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    Expr, Query, Select, SetExpr, Statement, Visit, Visitor,
+    Expr, Query, Select, SetExpr, Statement, TableFactor, Visit, Visitor,
 };
-use sqlparser::dialect::{Dialect, GenericDialect, MySqlDialect, PostgreSqlDialect};
+use sqlparser::dialect::{
+    Dialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
+};
 use sqlparser::parser::Parser;
 
 use crate::dbeaver::workspace::DbType;
@@ -20,11 +22,18 @@ use crate::guard::{GuardLayer, GuardRejection};
 /// - No `SELECT ... INTO` / `INTO OUTFILE` / `INTO DUMPFILE`
 /// - No forbidden side-effect / filesystem / network / lock functions
 /// - No sequence advancement (`NEXTVAL` / `NEXT VALUE FOR`)
-pub fn check_syntax(cleaned_sql: &str, db_type: DbType) -> Result<(), GuardRejection> {
+pub fn check_syntax(
+    cleaned_sql: &str,
+    db_type: DbType,
+    extra_forbidden: &[String],
+) -> Result<(), GuardRejection> {
     let dialect: Box<dyn Dialect> = match db_type {
         DbType::Postgresql => Box::new(PostgreSqlDialect {}),
         DbType::Mysql => Box::new(MySqlDialect {}),
         DbType::Oracle => Box::new(GenericDialect {}),
+        DbType::SqlServer => Box::new(MsSqlDialect {}),
+        DbType::Sqlite => Box::new(SQLiteDialect {}),
+        DbType::Jdbc => Box::new(GenericDialect {}),
         DbType::Unsupported => {
             return Err(reject("unsupported database dialect"));
         }
@@ -44,7 +53,9 @@ pub fn check_syntax(cleaned_sql: &str, db_type: DbType) -> Result<(), GuardRejec
     validate_top_level_statement(stmt, db_type)?;
 
     let mut inspector = ReadOnlyInspector {
+        db_type,
         forbidden: forbidden_functions(db_type),
+        extra_forbidden,
         violations: Vec::new(),
     };
     let _ = stmt.visit(&mut inspector);
@@ -127,12 +138,14 @@ fn statement_kind_name(stmt: &Statement) -> &'static str {
     }
 }
 
-struct ReadOnlyInspector {
+struct ReadOnlyInspector<'a> {
+    db_type: DbType,
     forbidden: &'static HashSet<&'static str>,
+    extra_forbidden: &'a [String],
     violations: Vec<String>,
 }
 
-impl ReadOnlyInspector {
+impl<'a> ReadOnlyInspector<'a> {
     fn check_select(&mut self, select: &Select) {
         if select.into.is_some() {
             self.violations
@@ -167,7 +180,7 @@ impl ReadOnlyInspector {
         let called: Vec<String> = raw_segments
             .iter()
             .map(|s| {
-                s.trim_matches(|c| c == '"' || c == '`' || c == '\'')
+                s.trim_matches(|c| matches!(c, '"' | '`' | '\'' | '[' | ']'))
                     .to_ascii_lowercase()
             })
             .filter(|s| !s.is_empty())
@@ -175,10 +188,22 @@ impl ReadOnlyInspector {
         if called.is_empty() {
             return;
         }
-        for &entry in self.forbidden {
+
+        // SQL Server prefix guard for extended/OLE procedures
+        if self.db_type == DbType::SqlServer && !only_package_members {
+            if let Some(last) = called.last() {
+                if last.starts_with("xp_") || last.starts_with("sp_oa") {
+                    self.violations
+                        .push(format!("function '{}' is not allowed", called.join(".")));
+                    return;
+                }
+            }
+        }
+
+        let matches_entry = |entry: &str| -> bool {
             let forbidden_segs: Vec<&str> = entry.split('.').collect();
             if only_package_members && forbidden_segs.len() < 2 {
-                continue;
+                return false;
             }
             if called.len() >= forbidden_segs.len() {
                 let tail = &called[called.len() - forbidden_segs.len()..];
@@ -187,16 +212,47 @@ impl ReadOnlyInspector {
                     .zip(forbidden_segs.iter())
                     .all(|(a, b)| a == b)
                 {
-                    self.violations
-                        .push(format!("function '{}' is not allowed", called.join(".")));
-                    return;
+                    return true;
                 }
+            }
+            false
+        };
+
+        for &entry in self.forbidden {
+            if matches_entry(entry) {
+                self.violations
+                    .push(format!("function '{}' is not allowed", called.join(".")));
+                return;
+            }
+        }
+        for entry in self.extra_forbidden {
+            let lower = entry.to_ascii_lowercase();
+            if matches_entry(&lower) {
+                self.violations
+                    .push(format!("function '{}' is not allowed", called.join(".")));
+                return;
+            }
+        }
+    }
+
+    fn check_table_hints(&mut self, with_hints: &[Expr]) {
+        for hint in with_hints {
+            let text = hint
+                .to_string()
+                .trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'))
+                .to_ascii_uppercase();
+            if matches!(
+                text.as_str(),
+                "UPDLOCK" | "XLOCK" | "HOLDLOCK" | "TABLOCKX" | "SERIALIZABLE"
+            ) {
+                self.violations
+                    .push(format!("table locking hint '{text}' is not allowed"));
             }
         }
     }
 }
 
-impl Visitor for ReadOnlyInspector {
+impl Visitor for ReadOnlyInspector<'_> {
     type Break = ();
 
     fn pre_visit_statement(&mut self, stmt: &Statement) -> ControlFlow<Self::Break> {
@@ -230,6 +286,31 @@ impl Visitor for ReadOnlyInspector {
                 .push("locking clauses (FOR UPDATE / FOR SHARE) are not allowed".to_string());
         }
         self.check_set_expr(&query.body);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, table_factor: &TableFactor) -> ControlFlow<Self::Break> {
+        match table_factor {
+            TableFactor::Table {
+                name,
+                args,
+                with_hints,
+                ..
+            } => {
+                if !with_hints.is_empty() {
+                    self.check_table_hints(with_hints);
+                }
+                if args.is_some() {
+                    let segments: Vec<String> = name.0.iter().map(|p| p.to_string()).collect();
+                    self.check_function_name(&segments, false);
+                }
+            }
+            TableFactor::Function { name, .. } => {
+                let segments: Vec<String> = name.0.iter().map(|p| p.to_string()).collect();
+                self.check_function_name(&segments, false);
+            }
+            _ => {}
+        }
         ControlFlow::Continue(())
     }
 

@@ -61,6 +61,12 @@ pub struct AppConfig {
     pub masking: MaskingConfig,
     pub allowed_connections: Option<HashSet<String>>,
     pub denied_connections: HashSet<String>,
+    pub jdbc_bridge_enabled: bool,
+    pub dbeaver_home: Option<PathBuf>,
+    pub dbeaver_drivers_home: Option<PathBuf>,
+    pub dbeaver_drivers_file: Option<PathBuf>,
+    pub java_path: Option<PathBuf>,
+    pub databases_dir: Option<PathBuf>,
 }
 
 impl Default for AppConfig {
@@ -76,6 +82,12 @@ impl Default for AppConfig {
             masking: MaskingConfig::default(),
             allowed_connections: None,
             denied_connections: HashSet::new(),
+            jdbc_bridge_enabled: true,
+            dbeaver_home: None,
+            dbeaver_drivers_home: None,
+            dbeaver_drivers_file: None,
+            java_path: None,
+            databases_dir: None,
         }
     }
 }
@@ -165,6 +177,36 @@ impl AppConfig {
         {
             cfg.denied_connections = parse_csv_set(&v);
         }
+        if let Ok(v) = env::var("DBEAVERMCP_JDBC_BRIDGE_ENABLED")
+            && let Some(b) = parse_bool(&v)
+        {
+            cfg.jdbc_bridge_enabled = b;
+        }
+        if let Ok(v) = env::var("DBEAVERMCP_DBEAVER_HOME")
+            && !v.trim().is_empty()
+        {
+            cfg.dbeaver_home = Some(PathBuf::from(v.trim()));
+        }
+        if let Ok(v) = env::var("DBEAVERMCP_DBEAVER_DRIVERS_HOME")
+            && !v.trim().is_empty()
+        {
+            cfg.dbeaver_drivers_home = Some(PathBuf::from(v.trim()));
+        }
+        if let Ok(v) = env::var("DBEAVERMCP_DBEAVER_DRIVERS_FILE")
+            && !v.trim().is_empty()
+        {
+            cfg.dbeaver_drivers_file = Some(PathBuf::from(v.trim()));
+        }
+        if let Ok(v) = env::var("DBEAVERMCP_JAVA_PATH")
+            && !v.trim().is_empty()
+        {
+            cfg.java_path = Some(PathBuf::from(v.trim()));
+        }
+        if let Ok(v) = env::var("DBEAVERMCP_DATABASES_DIR")
+            && !v.trim().is_empty()
+        {
+            cfg.databases_dir = Some(PathBuf::from(v.trim()));
+        }
 
         for raw in args {
             let arg = raw.as_ref();
@@ -248,6 +290,36 @@ impl AppConfig {
                             cfg.denied_connections = parse_csv_set(val);
                         }
                     }
+                    "--dbeavermcp.jdbc.enabled" | "--jdbc-bridge-enabled" => {
+                        if let Some(b) = parse_bool(val) {
+                            cfg.jdbc_bridge_enabled = b;
+                        }
+                    }
+                    "--dbeavermcp.dbeaver.home" | "--dbeaver-home" => {
+                        if !val.is_empty() {
+                            cfg.dbeaver_home = Some(PathBuf::from(val));
+                        }
+                    }
+                    "--dbeavermcp.dbeaver.drivers-home" | "--dbeaver-drivers-home" => {
+                        if !val.is_empty() {
+                            cfg.dbeaver_drivers_home = Some(PathBuf::from(val));
+                        }
+                    }
+                    "--dbeavermcp.dbeaver.drivers-file" | "--dbeaver-drivers-file" => {
+                        if !val.is_empty() {
+                            cfg.dbeaver_drivers_file = Some(PathBuf::from(val));
+                        }
+                    }
+                    "--dbeavermcp.java.path" | "--java-path" => {
+                        if !val.is_empty() {
+                            cfg.java_path = Some(PathBuf::from(val));
+                        }
+                    }
+                    "--dbeavermcp.databases-dir" | "--databases-dir" => {
+                        if !val.is_empty() {
+                            cfg.databases_dir = Some(PathBuf::from(val));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -301,6 +373,45 @@ fn parse_regex_list(input: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .collect()
+}
+
+fn parse_bool(input: &str) -> Option<bool> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn default_dbeaver_drivers_home() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(roaming) = dirs::config_dir() {
+            return roaming.join("DBeaverData").join("drivers");
+        }
+        if let Ok(appdata) = env::var("APPDATA") {
+            return PathBuf::from(appdata).join("DBeaverData").join("drivers");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            return home.join("Library").join("DBeaverData").join("drivers");
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(data) = dirs::data_local_dir() {
+            return data.join("DBeaverData").join("drivers");
+        }
+    }
+
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("DBeaverData")
+        .join("drivers")
 }
 
 pub fn default_dbeaver_workspace_dir() -> PathBuf {

@@ -169,12 +169,20 @@ pub fn check_and_strip_trailing_semicolon(
             continue;
         }
 
-        // Quoted identifiers: `"..."` or `` `...` ``
+        // Quoted identifiers: `"..."`, `` `...` ``, or SQL Server/SQLite `[...]`
         if b == b'"' || b == b'`' {
             code_seen = true;
             let start = i;
             i = skip_quoted(bytes, i, b, false)
                 .ok_or_else(|| reject("statement contains an unterminated quoted identifier"))?;
+            parse_sql.push_str(&sql[start..i]);
+            continue;
+        }
+        if matches!(db_type, DbType::SqlServer | DbType::Sqlite) && b == b'[' {
+            code_seen = true;
+            let start = i;
+            i = skip_bracket_ident(bytes, i)
+                .ok_or_else(|| reject("statement contains an unterminated bracketed identifier"))?;
             parse_sql.push_str(&sql[start..i]);
             continue;
         }
@@ -273,6 +281,23 @@ fn skip_quoted(bytes: &[u8], start: usize, quote: u8, allow_backslash: bool) -> 
         if b == quote {
             // Doubled quote escape (`''`, `""`, ``` `` ```)
             if i + 1 < len && bytes[i + 1] == quote {
+                i += 2;
+                continue;
+            }
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_bracket_ident(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut i = start + 1;
+    while i < len {
+        if bytes[i] == b']' {
+            // Doubled `]]` escape in T-SQL bracketed identifiers
+            if i + 1 < len && bytes[i + 1] == b']' {
                 i += 2;
                 continue;
             }

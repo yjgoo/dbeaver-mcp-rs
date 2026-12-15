@@ -9,6 +9,10 @@ use crate::config::AppConfig;
 use crate::dbeaver::crypto::{
     ConnectionSecrets, Credentials, SshTunnelSecrets, decrypt_credentials_file,
 };
+use crate::dbeaver::drivers::{
+    DriverCatalog, JdbcTarget, build_jdbc_url, extract_embedded_jdbc_secrets,
+    extract_host_port_from_jdbc_url, is_embedded_jdbc_url,
+};
 use crate::dbeaver::url::{ParsedTarget, RawConnectionInput, TargetKind, parse_connection_target};
 use crate::redact::Redactor;
 use crate::ssh::{
@@ -30,6 +34,9 @@ pub enum DbType {
     Postgresql,
     Mysql,
     Oracle,
+    SqlServer,
+    Sqlite,
+    Jdbc,
     Unsupported,
 }
 
@@ -38,6 +45,8 @@ pub enum DbType {
 pub enum UnavailableReason {
     CredentialsNotSaved,
     UnsupportedDatabase,
+    DriverNotFound,
+    JavaNotFound,
     SshCredentialsNotSaved,
     SshKeyNotFound,
     SshAgentNotFound,
@@ -62,8 +71,14 @@ pub struct ConnectionListing {
 }
 
 #[derive(Debug, Clone)]
+pub enum ExecutionBackend {
+    Native(ParsedTarget),
+    Jdbc(JdbcTarget),
+}
+
+#[derive(Debug, Clone)]
 pub struct AvailableRoute {
-    pub target: ParsedTarget,
+    pub backend: ExecutionBackend,
     pub ssh: Option<SshSettings>,
 }
 
@@ -185,6 +200,11 @@ pub fn load_connections_with_agent(
 ) -> Vec<ResolvedConnection> {
     let raw_entries = read_workspace_entries(&config.workspace_dir);
     let display_names = compute_display_names(&raw_entries);
+    let driver_catalog = if config.jdbc_bridge_enabled {
+        Some(DriverCatalog::load(config))
+    } else {
+        None
+    };
 
     let mut resolved = Vec::with_capacity(raw_entries.len());
     for (entry, display_name) in raw_entries.into_iter().zip(display_names.into_iter()) {
@@ -194,7 +214,8 @@ pub fn load_connections_with_agent(
         resolved.push(resolve_entry(
             entry,
             display_name,
-            &config.workspace_dir,
+            config,
+            driver_catalog.as_ref(),
             agent_available,
         ));
     }
@@ -627,7 +648,7 @@ fn compute_display_names(entries: &[RawCatalogEntry]) -> Vec<String> {
         .collect()
 }
 
-fn classify_db_type(entry: &RawCatalogEntry) -> DbType {
+fn classify_db_type(entry: &RawCatalogEntry, jdbc_bridge_enabled: bool) -> DbType {
     let provider = entry.provider.to_ascii_lowercase();
     let driver = entry.driver.to_ascii_lowercase();
     let url = entry
@@ -664,7 +685,32 @@ fn classify_db_type(entry: &RawCatalogEntry) -> DbType {
         return DbType::Oracle;
     }
 
-    DbType::Unsupported
+    if provider == "sqlserver"
+        || provider == "mssql"
+        || driver.starts_with("mssql")
+        || driver.starts_with("sqlserver")
+        || driver.contains("jtds")
+        || url.starts_with("jdbc:sqlserver:")
+        || url.starts_with("jdbc:jtds:sqlserver:")
+        || url.starts_with("sqlserver://")
+        || url.starts_with("mssql://")
+    {
+        return DbType::SqlServer;
+    }
+
+    if provider == "sqlite"
+        || driver.starts_with("sqlite")
+        || url.starts_with("jdbc:sqlite:")
+        || url.starts_with("sqlite:")
+    {
+        return DbType::Sqlite;
+    }
+
+    if jdbc_bridge_enabled {
+        DbType::Jdbc
+    } else {
+        DbType::Unsupported
+    }
 }
 
 fn check_ssh_readiness(ssh: &SshSettings, agent_available: bool) -> Option<UnavailableReason> {
@@ -743,14 +789,15 @@ fn register_ssh_secrets(redactor: &mut Redactor, ssh: &SshSettings) {
 fn resolve_entry(
     entry: RawCatalogEntry,
     display_name: String,
-    workspace_dir: &Path,
+    config: &AppConfig,
+    driver_catalog: Option<&DriverCatalog>,
     agent_available: bool,
 ) -> ResolvedConnection {
-    let db_type = classify_db_type(&entry);
+    let db_type = classify_db_type(&entry, config.jdbc_bridge_enabled);
 
     // Build per-connection redactor immediately with every sensitive piece of metadata.
     let mut redactor = Redactor::new();
-    redactor.add_secret(workspace_dir.to_string_lossy());
+    redactor.add_secret(config.workspace_dir.to_string_lossy());
     if let Some(raw_url) = &entry.url {
         redactor.add_secret(raw_url);
     }
@@ -786,10 +833,17 @@ fn resolve_entry(
         }
     }
 
+    if db_type == DbType::Jdbc {
+        return resolve_jdbc_entry(entry, display_name, driver_catalog, redactor);
+    }
+
     let target_kind = match db_type {
         DbType::Postgresql => TargetKind::Postgresql,
         DbType::Mysql => TargetKind::Mysql,
         DbType::Oracle => TargetKind::Oracle,
+        DbType::SqlServer => TargetKind::SqlServer,
+        DbType::Sqlite => TargetKind::Sqlite,
+        DbType::Jdbc => unreachable!(),
         DbType::Unsupported => {
             return ResolvedConnection {
                 display_name,
@@ -834,11 +888,39 @@ fn resolve_entry(
     redactor.add_identifier(&parsed.host);
     redactor.add_identifier(&parsed.username);
     redactor.add_secret(&parsed.password);
+    if let Some(path) = &parsed.sqlite_path {
+        redactor.add_secret(path.to_string_lossy());
+        if let Some(parent) = path.parent() {
+            let p_str = parent.to_string_lossy();
+            if p_str.len() >= 3 {
+                redactor.add_secret(p_str);
+            }
+        }
+    }
     for secret in &parsed.url_embedded_secrets {
         redactor.add_secret(secret);
     }
 
-    if !entry.save_password && parsed.username.is_empty() && parsed.password.is_empty() {
+    if db_type == DbType::Sqlite {
+        let valid_file = parsed
+            .sqlite_path
+            .as_deref()
+            .map(Path::is_file)
+            .unwrap_or(false);
+        if !valid_file {
+            return ResolvedConnection {
+                display_name,
+                project: entry.project,
+                id: entry.id,
+                name: entry.name,
+                db_type,
+                availability: ConnectionAvailability::Unavailable(
+                    UnavailableReason::InvalidConfiguration,
+                ),
+                redactor,
+            };
+        }
+    } else if !entry.save_password && parsed.username.is_empty() && parsed.password.is_empty() {
         return ResolvedConnection {
             display_name,
             project: entry.project,
@@ -859,7 +941,191 @@ fn resolve_entry(
         name: entry.name,
         db_type,
         availability: ConnectionAvailability::Available(AvailableRoute {
-            target: parsed,
+            backend: ExecutionBackend::Native(parsed),
+            ssh: entry.ssh,
+        }),
+        redactor,
+    }
+}
+
+fn resolve_jdbc_entry(
+    entry: RawCatalogEntry,
+    display_name: String,
+    driver_catalog: Option<&DriverCatalog>,
+    mut redactor: Redactor,
+) -> ResolvedConnection {
+    let Some(catalog) = driver_catalog else {
+        return ResolvedConnection {
+            display_name,
+            project: entry.project,
+            id: entry.id,
+            name: entry.name,
+            db_type: DbType::Unsupported,
+            availability: ConnectionAvailability::Unavailable(
+                UnavailableReason::UnsupportedDatabase,
+            ),
+            redactor,
+        };
+    };
+
+    let resolved_drv = catalog.resolve_driver(&entry.provider, &entry.driver);
+    for jar in &resolved_drv.jars {
+        redactor.add_secret(jar.to_string_lossy());
+    }
+    if let Some(java) = &catalog.java_exe {
+        redactor.add_secret(java.to_string_lossy());
+    }
+
+    let Some(jdbc_url) = build_jdbc_url(
+        entry.url.as_deref(),
+        resolved_drv.sample_url.as_deref(),
+        entry.host.as_deref(),
+        entry.port.as_deref(),
+        resolved_drv.default_port,
+        entry.database.as_deref(),
+    ) else {
+        return ResolvedConnection {
+            display_name,
+            project: entry.project,
+            id: entry.id,
+            name: entry.name,
+            db_type: DbType::Jdbc,
+            availability: ConnectionAvailability::Unavailable(
+                UnavailableReason::InvalidConfiguration,
+            ),
+            redactor,
+        };
+    };
+
+    redactor.add_secret(&jdbc_url);
+
+    let (url_user, url_pass, embedded_secrets) = extract_embedded_jdbc_secrets(&jdbc_url);
+    for s in &embedded_secrets {
+        redactor.add_secret(s);
+    }
+
+    let saved_user = entry
+        .credentials
+        .as_ref()
+        .map(|c| c.user.as_str())
+        .filter(|s| !s.is_empty());
+    let saved_pass = entry
+        .credentials
+        .as_ref()
+        .map(|c| c.password.as_str())
+        .filter(|s| !s.is_empty());
+
+    let username = saved_user
+        .map(ToOwned::to_owned)
+        .or(url_user)
+        .or_else(|| entry.properties.get("user").cloned())
+        .unwrap_or_default();
+    let password = saved_pass
+        .map(ToOwned::to_owned)
+        .or(url_pass)
+        .or_else(|| entry.properties.get("password").cloned())
+        .unwrap_or_default();
+
+    redactor.add_identifier(&username);
+    redactor.add_secret(&password);
+
+    let (url_host, url_port) = extract_host_port_from_jdbc_url(&jdbc_url);
+    let host = entry
+        .host
+        .clone()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(url_host);
+    let port = entry
+        .port
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .or(url_port)
+        .or(resolved_drv.default_port);
+
+    if let Some(h) = &host {
+        redactor.add_identifier(h);
+    }
+
+    let requires_credentials = resolved_drv
+        .requires_credentials
+        .unwrap_or_else(|| !is_embedded_jdbc_url(&jdbc_url));
+
+    if requires_credentials && !entry.save_password && username.is_empty() && password.is_empty() {
+        return ResolvedConnection {
+            display_name,
+            project: entry.project,
+            id: entry.id,
+            name: entry.name,
+            db_type: DbType::Jdbc,
+            availability: ConnectionAvailability::Unavailable(
+                UnavailableReason::CredentialsNotSaved,
+            ),
+            redactor,
+        };
+    }
+
+    if resolved_drv.jars.is_empty() {
+        return ResolvedConnection {
+            display_name,
+            project: entry.project,
+            id: entry.id,
+            name: entry.name,
+            db_type: DbType::Jdbc,
+            availability: ConnectionAvailability::Unavailable(UnavailableReason::DriverNotFound),
+            redactor,
+        };
+    }
+
+    let Some(java_exe) = catalog.java_exe.clone() else {
+        return ResolvedConnection {
+            display_name,
+            project: entry.project,
+            id: entry.id,
+            name: entry.name,
+            db_type: DbType::Jdbc,
+            availability: ConnectionAvailability::Unavailable(UnavailableReason::JavaNotFound),
+            redactor,
+        };
+    };
+
+    // Merge DBeaver connection properties + declarative dialect.json properties
+    let mut props = entry.properties;
+    for (k, v) in resolved_drv.extra_properties {
+        props.entry(k).or_insert(v);
+    }
+    // Strip user/password from generic properties map because they are passed explicitly
+    props.retain(|k, _| {
+        !matches!(
+            k.to_ascii_lowercase().as_str(),
+            "user" | "username" | "password" | "pwd"
+        )
+    });
+
+    ResolvedConnection {
+        display_name,
+        project: entry.project,
+        id: entry.id,
+        name: entry.name,
+        db_type: DbType::Jdbc,
+        availability: ConnectionAvailability::Available(AvailableRoute {
+            backend: ExecutionBackend::Jdbc(JdbcTarget {
+                provider: entry.provider,
+                driver: entry.driver,
+                jdbc_url,
+                host,
+                port,
+                username,
+                password,
+                properties: props,
+                driver_class: resolved_drv.driver_class,
+                driver_jars: resolved_drv.jars,
+                java_exe,
+                extra_forbidden_functions: resolved_drv.extra_forbidden_functions,
+                read_only_transaction_sql: resolved_drv.read_only_transaction_sql,
+                url_embedded_secrets: embedded_secrets,
+            }),
             ssh: entry.ssh,
         }),
         redactor,
@@ -1102,10 +1368,25 @@ mod tests {
             .iter()
             .find(|c| c.connection_name == "legacy-fb")
             .unwrap();
-        assert_eq!(fb.db_type, DbType::Unsupported);
+        assert_eq!(fb.db_type, DbType::Jdbc);
         assert!(!fb.available);
         assert_eq!(
             fb.unavailable_reason,
+            Some(UnavailableReason::DriverNotFound)
+        );
+
+        // When JDBC bridge is disabled, Firebird falls back to UnsupportedDatabase
+        let mut disabled_cfg = cfg.clone();
+        disabled_cfg.jdbc_bridge_enabled = false;
+        let disabled_conns = load_connections(&disabled_cfg);
+        let fb_disabled = disabled_conns
+            .iter()
+            .find(|c| c.display_name == "legacy-fb")
+            .unwrap()
+            .to_listing();
+        assert_eq!(fb_disabled.db_type, DbType::Unsupported);
+        assert_eq!(
+            fb_disabled.unavailable_reason,
             Some(UnavailableReason::UnsupportedDatabase)
         );
 

@@ -2,9 +2,9 @@
 
 [English](README.md) | [Español](README.es.md) | **简体中文**
 
-> **`rs` = Rust & Security** — 一个面向隐私与安全优先设计的纯 Rust [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) Server，让 AI 工具复用你本地 [DBeaver](https://dbeaver.io/) 中已配置的 PostgreSQL、MySQL 和 Oracle 连接（含多跳 SSH 隧道）执行严格**只读 SQL**，同时**绝不向大模型暴露连接串、凭据，并对查询结果中的敏感数据自动脱敏**。
+> **`rs` = Rust & Security** — 一个面向隐私与安全优先设计的 Rust [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) Server，让 AI 工具复用你本地 [DBeaver](https://dbeaver.io/) 中已配置的连接执行严格**只读 SQL** —— **原生支持** PostgreSQL、MySQL/MariaDB、Oracle、SQL Server 与 SQLite，并通过**通用 JDBC Bridge** 扩展支持达梦（DM8）、人大金仓（KingbaseES）、OceanBase、TiDB、ClickHouse、StarRocks、DuckDB、DB2 等几乎全部 DBeaver 数据库（含多跳 SSH 隧道），同时**绝不向大模型暴露连接串、凭据，并对查询结果中的敏感数据自动脱敏**。
 
-灵感源自 [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp)，使用纯 Rust 从零重构：单个原生可执行文件、毫秒级冷启动、无需 JVM 与 Oracle Instant Client/OCI 依赖，从连接列表、报错脱敏到查询结果脱敏全链路保护数据隐私。
+灵感源自 [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp)，采用 **Rust 混合架构** 从零重构：五大主流数据库使用纯 Rust 原生驱动（毫秒级冷启动、零 JVM/OCI 依赖）；其余数据库按需调用内嵌的 15 KB 零依赖 JDBC 微型 Worker，直接复用本机 DBeaver 自带 JRE 与 `drivers.xml` 驱动包，Rust 始终作为唯一的安全与隐私网关。
 
 ---
 
@@ -30,19 +30,21 @@ Agent 会自动从 [Releases](https://github.com/yjgoo/dbeaver-mcp-rs/releases) 
 | **凭据处理** | 仅解密密码文件 | 内存解密 `credentials-config.json`（AES-128-CBC），并兼容解析 JDBC URL 中内嵌的凭据；核心结构体自定义 `Debug` 全量 `[REDACTED]`，零凭据日志 |
 | **只读安全护栏** | 4 层只读保护 | 完整 **4 层只读保护**，额外拦截 MySQL `/*!...*/` 可执行注释、`INTO OUTFILE/DUMPFILE`、`:=` 会话变量赋值、`SHOW VARIABLES` 与 100+ 危险函数 |
 | **连接范围控制** | 暴露工作区全部连接 | 支持 `DBEAVERMCP_ALLOWED_CONNECTIONS` / `DBEAVERMCP_DENIED_CONNECTIONS` 白名单与黑名单精细管控 |
-| **运行时与体积** | ~90 MB（含捆绑 JRE），默认 256 MB 堆上限 | **单个原生二进制（~16 MB）**，纯 Rust（无需 JVM，无需 Oracle Instant Client / OCI） |
+| **运行时与体积** | ~90 MB（含捆绑 JRE），默认 256 MB 堆上限 | **单个原生二进制（~20 MB）** —— PostgreSQL/MySQL/Oracle/SQL Server/SQLite 零 JVM 运行；其他 JDBC 数据库自动复用 DBeaver 自带 JRE |
 
 ---
 
 ## 支持的数据库与连接方式
 
-| 类型 | 状态 | 传输加密 | 说明 |
+| 类型 | 执行引擎 | 传输加密 | 说明 |
 |---|---|---|---|
-| **PostgreSQL** | 支持 | `rustls`（`sslmode=disable/allow/prefer/require/verify-ca/verify-full`） | 强制 `default_transaction_read_only=on`、`BEGIN TRANSACTION READ ONLY` 与 `SET LOCAL statement_timeout` |
-| **MySQL / MariaDB** | 支持 | `rustls`（`sslMode`、`useSSL`） | 强制 `SET SESSION TRANSACTION READ ONLY` 与 `START TRANSACTION READ ONLY`；对 `SHOW`/`DESCRIBE`/`EXPLAIN` 自动走文本协议，规避 MySQL `ER_UNSUPPORTED_PS (1295)` |
-| **Oracle** | 支持 | `rustls`（`TCPS` / `ssl=true`） | 纯 Rust TNS/TTC 瘦驱动（`oracle-rs`，**无需安装 Oracle Instant Client / OCI**）；支持 Service Name、SID 与 TNS 描述符；强制 `SET TRANSACTION READ ONLY`、有界 LOB 读取与 `ROLLBACK` |
-| **SSH 隧道连接** | 支持 | 纯 Rust `russh`（`ring`） | 支持密码、`keyboard-interactive`、私钥文件/内嵌密钥（OpenSSH/PEM/PKCS#8/PuTTY `.ppk`，含带口令解密）、SSH Agent（`SSH_AUTH_SOCK`、Windows OpenSSH Agent、Pageant）与多跳跳板机 |
-| **其他数据库** | 暂不支持 | — | 自动标记为 `UNSUPPORTED_DATABASE` |
+| **PostgreSQL** | **原生 Rust** (`sqlx`) | `rustls`（`sslmode=disable/allow/prefer/require/verify-ca/verify-full`） | 强制 `default_transaction_read_only=on`、`BEGIN TRANSACTION READ ONLY` 与 `SET LOCAL statement_timeout` |
+| **MySQL / MariaDB** | **原生 Rust** (`sqlx`) | `rustls`（`sslMode`、`useSSL`） | 强制 `SET SESSION TRANSACTION READ ONLY` 与 `START TRANSACTION READ ONLY`；对 `SHOW`/`DESCRIBE`/`EXPLAIN` 自动走文本协议，规避 MySQL `ER_UNSUPPORTED_PS (1295)` |
+| **Oracle** | **原生 Rust** (`oracle-rs`) | `rustls`（`TCPS` / `ssl=true`） | 纯 Rust TNS/TTC 瘦驱动（**无需安装 Oracle Instant Client / OCI**）；支持 Service Name、SID 与 TNS 描述符；强制 `SET TRANSACTION READ ONLY`、有界 LOB 读取与 `ROLLBACK` |
+| **SQL Server** | **原生 Rust** (`tiberius`) | `rustls`（TDS 7.4 / TDS 8.0 `encrypt=strict`、`trustServerCertificate`） | 纯 Rust TDS 驱动；强制 `ApplicationIntent=ReadOnly`、`SET ROWCOUNT`、`BEGIN TRANSACTION` + `ROLLBACK`，支持命名实例（`host\SQLEXPRESS`）与 `jtds` URL |
+| **SQLite** | **原生 Rust** (`sqlx`) | 本地文件 | 以 OS/库级 `SQLITE_OPEN_READONLY` + `PRAGMA query_only = ON` + `BEGIN`/`ROLLBACK` 打开，无需保存密码，本地文件路径绝不泄露给大模型 |
+| **其他 DBeaver JDBC 数据库** *（达梦 DM8、人大金仓 KingbaseES、OceanBase、TiDB、ClickHouse、StarRocks、DuckDB、DB2 等）* | **通用 JDBC Bridge** *（混合引擎）* | 由 JDBC 驱动处理 | 直接复用 DBeaver 自带 JRE 与 `drivers.xml` 已下载 JAR（也支持 `databases/<provider>/` 放入驱动与声明式 `dialect.json`）；SQL 护栏、SSH 隧道、报错脱敏与结果 PII 脱敏均由 Rust 统一兜底 |
+| **SSH 隧道连接** | **原生 Rust** (`russh`) | 纯 Rust `russh`（`ring`） | 同时支持原生引擎与 JDBC Bridge：密码、`keyboard-interactive`、私钥文件/内嵌密钥（OpenSSH/PEM/PKCS#8/PuTTY `.ppk`）、SSH Agent（`SSH_AUTH_SOCK`、Windows OpenSSH Agent、Pageant）与多跳跳板机 |
 
 ---
 
@@ -79,22 +81,44 @@ Agent 会自动从 [Releases](https://github.com/yjgoo/dbeaver-mcp-rs/releases) 
    - 拦截未闭合字符串/标识符/注释、嵌套块注释（`/* /* ... */ */`）、`//` 歧义、MySQL 可执行条件注释（`/*!50000 ... */`）。
    - 首关键字必须为 `SELECT`、`WITH`、`EXPLAIN`、`SHOW`、`VALUES`、`DESCRIBE` 或 `DESC`。
 2. **语法树护栏（AST Syntax Guard，基于 `sqlparser`）**：
-   - 使用 `PostgreSqlDialect` / `MySqlDialect` 解析并递归遍历整棵 AST。
+   - 按数据库类型选用 `PostgreSqlDialect` / `MySqlDialect` / `MsSqlDialect` / `SQLiteDialect` / `GenericDialect` 解析，并递归审查语句、表达式与表值函数。
    - 拦截一切 DML/DDL/事务/权限/会话修改语句及改写型 CTE（如 `WITH d AS (DELETE ... RETURNING *) SELECT * FROM d`）。
-   - 拦截加锁子句（`FOR UPDATE`、`FOR SHARE`、`LOCK IN SHARE MODE`）、`SELECT ... INTO` / `INTO OUTFILE` / `INTO DUMPFILE`、MySQL `:=` 变量赋值、`NEXTVAL` 与 `SHOW VARIABLES`。
-   - 拦截方言危险函数（包含带 schema 限定名的调用如 `pg_catalog.pg_read_file`）：
+   - 拦截加锁子句（`FOR UPDATE`、`FOR SHARE`、`LOCK IN SHARE MODE`）、SQL Server 表级锁提示（`WITH (UPDLOCK / XLOCK / HOLDLOCK / TABLOCKX / SERIALIZABLE)`）、`SELECT ... INTO` / `INTO OUTFILE` / `INTO DUMPFILE`、MySQL `:=` 变量赋值、`NEXTVAL` 与 `SHOW VARIABLES`。
+   - 拦截方言危险标量函数与表值函数（含带 schema 限定名的调用如 `pg_catalog.pg_read_file`）：
      - **PostgreSQL**：100+ 危险函数，含 `pg_read_file`、`pg_terminate_backend`、`dblink*`、`lo_*`、`set_config`、`current_setting`、`pg_advisory_lock*`、`query_to_xml*`、`pg_sleep*`、`nextval`、`setval` 等。
      - **MySQL**：`load_file`、`get_lock`、`release_lock`、`release_all_locks`、`is_free_lock`、`is_used_lock`、`sleep`、`benchmark`、`sys_exec`、`sys_eval` 及复制/GTID 等待函数。
      - **Oracle**：60+ 危险内置包与函数，含 `utl_http.*`、`utl_tcp.*`、`utl_smtp.*`、`utl_file.*`、`utl_inaddr.*`、`dbms_sql.*`、`dbms_xmlgen.*`、`dbms_xmlstore.*`、`dbms_lock.*`、`dbms_pipe.*`、`dbms_aq.*`、`dbms_ldap.*`、`dbms_java.*`、`dbms_cloud.*`、`apex_web_service.*`、`bfilename`、`httpuritype` 等。
+     - **SQL Server**：`OPENROWSET`、`OPENDATASOURCE`、`OPENQUERY`、`xp_*`、`sp_oa*`、`sp_configure`、`sp_executesql`、`fn_dblog`、`fn_get_audit_file`、`fn_xe_file_target_read_file`、`WAITFOR` 等。
+     - **SQLite**：`load_extension`、`fts3_tokenizer`、`readfile`、`writefile`、`edit`、`sqlar_*`（且 `PRAGMA` / `ATTACH` / `VACUUM` 在词法层即被拦截）。
+     - **通用 JDBC**：内置跨库高危函数黑名单 + 达梦/人大金仓/ClickHouse/DuckDB 默认高危函数表 + `dialect.json` 自定义 `forbiddenFunctions`。
 3. **数据库层只读事务**：
    - **PostgreSQL**：启动参数强制 `default_transaction_read_only=on`，每条语句执行 `BEGIN TRANSACTION READ ONLY` 与 `SET LOCAL statement_timeout`。
    - **MySQL**：会话级 `SET SESSION TRANSACTION READ ONLY`、每条语句 `START TRANSACTION READ ONLY` 与尽力而为的 `SET SESSION max_execution_time`。
    - **Oracle**：每条语句强制执行 `SET TRANSACTION READ ONLY`（词法层支持 `q'[...]'` 替代引号，LOB 读取自动限流截断）。
+   - **SQL Server**：TDS `ApplicationIntent=ReadOnly`、显式 `BEGIN TRANSACTION` 与服务端 `SET ROWCOUNT <maxRows+1>`。
+   - **SQLite**：底层 `SQLITE_OPEN_READONLY`（`read_only(true)`、`create_if_missing(false)`）叠加 `PRAGMA query_only = ON`。
+   - **通用 JDBC Bridge**：`conn.setReadOnly(true)`、`conn.setAutoCommit(false)`、可选 `dialect.json` `readOnlyTransactionSql`、`stmt.setMaxRows`、`stmt.setQueryTimeout` 与有界 `Blob`/`Clob` 读取。
 4. **强制回滚与资源上限**：
    - 每次调用独立建连，每条语句结束后无条件 `ROLLBACK`，调用结束立即关闭连接。
    - 严格执行整次调用超时（默认 30s）、行数上限（默认 200，上限 5000）与单单元格截断（默认 65,536 字符或 Base64 前原始字节）。
 
-### 3. 隐私安全的 SSH 隧道
+### 3. 通用 JDBC Bridge 与 `databases/` 声明式扩展
+
+对于五大原生引擎之外的数据库（如达梦 DM8、人大金仓 KingbaseES、OceanBase、TiDB、ClickHouse、StarRocks、DuckDB、DB2、Firebird 等），`dbeaver-mcp-rs` 按需拉起内嵌的 15 KB 零依赖 Java 17+ 微型 Worker（`jdbc-bridge.jar`）：
+
+- **零额外安装**：自动发现本机 DBeaver 自带的 JRE（依次回退 `JAVA_HOME` / `PATH`），自动解析 DBeaver `drivers.xml` 中的驱动类与已下载 JAR（`${drivers_home}` / `${dbeaver_home}`）。
+- **凭据管道隔离**：JDBC URL 与账号密码**仅通过标准输入（stdin）JSON 管道**传递给子进程，绝不出现在命令行参数或环境变量中；所有报错经 Rust `Redactor` 清洗，所有结果行经 Rust `DataMasker` 脱敏。
+- **可选插件目录（`databases/`）**：支持将自定义 JDBC 驱动 JAR 与**纯声明式 `dialect.json`**（杜绝 Groovy 等任意脚本执行风险）放入 `<可执行文件目录>/databases/<provider>/` 或 `<provider>/<driver>/`（或通过 `DBEAVERMCP_DATABASES_DIR` 指定）：
+  ```json
+  {
+    "driverClass": "dm.jdbc.driver.DmDriver",
+    "forbiddenFunctions": ["sf_set_para_value", "custom_danger_fn"],
+    "readOnlyTransactionSql": "SET TRANSACTION READ ONLY",
+    "connectionProperties": { "loginTimeout": "10" }
+  }
+  ```
+
+### 4. 隐私安全的 SSH 隧道
 
 自动读取并复用 DBeaver 连接中的 **SSH** 标签配置：
 
@@ -104,7 +128,7 @@ Agent 会自动从 [Releases](https://github.com/yjgoo/dbeaver-mcp-rs/releases) 
 - **零泄露报错**：SSH 报错仅输出跳数与错误类别（如 `SSH hop 1: authentication failed`），绝不泄露跳板机地址、账号、口令或私钥路径。
 - **主机密钥策略**：与 DBeaver 默认行为一致（自动接受 SSH 主机密钥）。
 
-### 4. 查询结果敏感数据自动脱敏
+### 5. 查询结果敏感数据自动脱敏
 
 默认开启（`DBEAVERMCP_MASKING_MODE=standard`），`execute_read_only_query` 返回的每个单元格离开进程前都会经过双层脱敏引擎处理：
 
@@ -127,7 +151,7 @@ Agent 会自动从 [Releases](https://github.com/yjgoo/dbeaver-mcp-rs/releases) 
   - `off`：关闭查询结果脱敏
   - 支持 `DBEAVERMCP_MASKING_EXTRA_COLUMNS`（自定义脱敏列）、`DBEAVERMCP_MASKING_ALLOW_COLUMNS`（白名单豁免列）和 `DBEAVERMCP_MASKING_EXTRA_REGEX`（自定义正则）。发生脱敏时结果会自动附带 `"maskedValues": <数量>`。
 
-### 5. 安全边界说明
+### 6. 安全边界说明
 
 任何应用层护栏都不能替代数据库本身的权限隔离：
 
@@ -176,8 +200,8 @@ cargo build --release
 推送任意 `v*` 语义化版本标签即可自动触发三端测试、四平台编译打包、生成 `SHA256SUMS.txt` 并发布到 GitHub Releases：
 
 ```powershell
-git tag -a v0.2.0 -m "Release v0.2.0"
-git push origin v0.2.0
+git tag -a v0.4.0 -m "Release v0.4.0"
+git push origin v0.4.0
 ```
 
 也可以在仓库的 **Actions → Release → Run workflow** 中手动触发发布。
@@ -250,9 +274,9 @@ command = 'D:\projects\dbeaver-mcp-rs\target\release\dbeaver-mcp-rs.exe'
 | `connectionName` | 传给 `execute_read_only_query` 的唯一连接名称 |
 | `project` | 所属 DBeaver 项目名 |
 | `name` | DBeaver 中的连接显示名称 |
-| `dbType` | `postgresql`、`mysql`、`oracle` 或 `unsupported` |
+| `dbType` | `postgresql`、`mysql`、`oracle`、`sqlserver`、`sqlite`、`jdbc` 或 `unsupported` |
 | `available` | 当前是否可查询 |
-| `unavailableReason` | 仅不可用时出现：`CREDENTIALS_NOT_SAVED`、`UNSUPPORTED_DATABASE`、`SSH_CREDENTIALS_NOT_SAVED`、`SSH_KEY_NOT_FOUND`、`SSH_AGENT_NOT_FOUND` 或 `INVALID_CONFIGURATION` |
+| `unavailableReason` | 仅不可用时出现：`CREDENTIALS_NOT_SAVED`、`UNSUPPORTED_DATABASE`、`DRIVER_NOT_FOUND`、`JAVA_NOT_FOUND`、`SSH_CREDENTIALS_NOT_SAVED`、`SSH_KEY_NOT_FOUND`、`SSH_AGENT_NOT_FOUND` 或 `INVALID_CONFIGURATION` |
 
 ### `execute_read_only_query`
 
@@ -310,6 +334,12 @@ command = 'D:\projects\dbeaver-mcp-rs\target\release\dbeaver-mcp-rs.exe'
 | `DBEAVERMCP_MASKING_EXTRA_REGEX` | `--dbeavermcp.masking.extra-regex` / `--masking-extra-regex` | *(空)* | 自定义敏感文本正则（多条用 `;;` 分隔） |
 | `DBEAVERMCP_QUERY_MAX_STATEMENTS` | `--dbeavermcp.query.max-statements` | `50` | 单次调用最多执行的语句数 |
 | `DBEAVERMCP_QUERY_MAX_VALUE_LENGTH` | `--dbeavermcp.query.max-value-length` | `65536` | 单单元格截断阈值（字符数或 Base64 编码前字节数） |
+| `DBEAVERMCP_JDBC_BRIDGE_ENABLED` | `--dbeavermcp.jdbc.enabled` / `--jdbc-bridge-enabled` | `true` | 开启（`true`）或关闭（`false`）面向非原生数据库的通用 JDBC Bridge |
+| `DBEAVERMCP_DBEAVER_HOME` | `--dbeavermcp.dbeaver.home` / `--dbeaver-home` | *(自动检测)* | 覆盖 DBeaver 安装目录（用于 `${dbeaver_home}` 与自带 JRE 查找） |
+| `DBEAVERMCP_DBEAVER_DRIVERS_HOME` | `--dbeavermcp.dbeaver.drivers-home` / `--dbeaver-drivers-home` | 系统默认 DBeaver `drivers` 目录 | 覆盖 DBeaver 下载 JDBC JAR 的 `${drivers_home}` 路径 |
+| `DBEAVERMCP_DBEAVER_DRIVERS_FILE` | `--dbeavermcp.dbeaver.drivers-file` / `--dbeaver-drivers-file` | `<workspace>/.metadata/.config/drivers.xml` | 覆盖 DBeaver `drivers.xml` 文件路径 |
+| `DBEAVERMCP_JAVA_PATH` | `--dbeavermcp.java.path` / `--java-path` | *(DBeaver JRE → `JAVA_HOME` → `PATH`)* | 指定通用 JDBC Bridge 使用的 Java 可执行文件路径 |
+| `DBEAVERMCP_DATABASES_DIR` | `--dbeavermcp.databases-dir` / `--databases-dir` | `<可执行文件目录>/databases` | 可选插件目录，用于存放 `<provider>[/<driver>]/` 下的驱动 JAR 与声明式 `dialect.json` |
 
 ---
 
@@ -324,29 +354,37 @@ dbeaver-mcp-rs/
 ├── README.md                 # 英文文档
 ├── README.es.md              # 西班牙语文档
 ├── README.zh-CN.md           # 简体中文文档
+├── jdbc-bridge/
+│   ├── JdbcBridge.java       # 零外部依赖 Java 17+ 微型 JDBC Worker 源码
+│   └── jdbc-bridge.jar       # 15 KB 预编译 Worker（编译期内嵌进 Rust 单文件）
 ├── src/
 │   ├── main.rs               # 入口：加载配置并启动 MCP stdio 服务
-│   ├── config.rs             # 环境变量 / CLI 参数解析、黑白名单与脱敏配置
+│   ├── config.rs             # 环境变量 / CLI 参数解析、黑白名单、脱敏与 JDBC 配置
 │   ├── masking.rs            # 查询结果敏感数据脱敏引擎（列名 + 值模式 + 递归 JSON）
 │   ├── redact.rs             # 报错敏感信息脱敏器（URL / 密码 / 主机 / IP / 本地路径）
 │   ├── dbeaver/
 │   │   ├── crypto.rs         # DBeaver credentials-config.json AES-128-CBC 解密
-│   │   ├── url.rs            # PostgreSQL / MySQL JDBC URL 解析与 SSL 模式映射
+│   │   ├── drivers.rs        # DBeaver drivers.xml 解析、JRE 自动发现与 dialect.json 加载
+│   │   ├── url.rs            # PostgreSQL / MySQL / Oracle / SQL Server / SQLite URL 解析
 │   │   └── workspace.rs      # 多项目扫描、同名消歧与隐私安全 ConnectionListing
 │   ├── guard/
-│   │   ├── lexical.rs        # Layer 1 词法扫描（单语句、注释与关键字护卫）
-│   │   ├── syntax.rs         # Layer 2 sqlparser AST 递归只读审查
-│   │   └── dialects.rs       # PostgreSQL / MySQL 禁用危险函数表
+│   │   ├── lexical.rs        # Layer 1 词法扫描（单语句、注释、q 引号、[标识符]）
+│   │   ├── syntax.rs         # Layer 2 sqlparser AST 递归只读审查（含表值函数与锁提示）
+│   │   └── dialects.rs       # 各数据库方言禁用危险函数表
 │   ├── db/
 │   │   ├── postgres.rs       # PostgreSQL 纯 Rust 只读执行器与类型解码
 │   │   ├── mysql.rs          # MySQL 纯 Rust 只读执行器（含文本协议自适应）
 │   │   ├── oracle.rs         # Oracle 纯 Rust 只读执行器（Service Name / SID / TNS、有界 LOB）
+│   │   ├── sqlserver.rs      # SQL Server 纯 Rust 只读执行器（TDS 7.4/8.0、ApplicationIntent=ReadOnly）
+│   │   ├── sqlite.rs         # SQLite 原生只读执行器（SQLITE_OPEN_READONLY + PRAGMA query_only）
+│   │   ├── jdbc.rs           # 通用 JDBC Bridge 调度器（stdin JSON 管道 + 超时强杀 + 脱敏）
 │   │   └── value.rs          # 字符/字节截断与高精度 Decimal 序列化
 │   ├── ssh/
 │   │   └── mod.rs            # 纯 Rust 单跳/多跳 SSH 隧道（127.0.0.1:0 本地转发）
 │   └── mcp/
 │       └── mod.rs            # MCP JSON-RPC 2.0 Stdio 协议与工具处理器
 └── tests/
+    ├── engines_e2e.rs        # 原生 SQLite、SQL Server 与真实 JVM JDBC Bridge 端到端测试
     ├── mcp_privacy_e2e.rs    # 隐私零泄露测试与真实二进制 stdio 端到端测试
     └── ssh_tunnel_e2e.rs     # 进程内 SSH 单跳与双跳跳板机转发端到端测试
 ```

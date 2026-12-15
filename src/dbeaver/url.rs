@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use percent_encoding::percent_decode_str;
@@ -24,14 +25,18 @@ pub enum SslPreference {
     VerifyFull,
 }
 
-/// Internal connection target for PostgreSQL, MySQL, or Oracle.
-/// Debug intentionally redacts host, port, database, username, and password.
+/// Internal connection target for PostgreSQL, MySQL, Oracle, SQL Server, or SQLite.
+/// Debug intentionally redacts host, port, database, username, password, and local paths.
 #[derive(Clone)]
 pub struct ParsedTarget {
     pub host: String,
     pub port: u16,
     pub database: Option<String>,
     pub oracle_service_kind: Option<OracleServiceKind>,
+    pub instance_name: Option<String>,
+    pub trust_server_certificate: bool,
+    pub encrypt_strict: bool,
+    pub sqlite_path: Option<PathBuf>,
     pub username: String,
     pub password: String,
     pub ssl: SslPreference,
@@ -47,6 +52,7 @@ impl fmt::Debug for ParsedTarget {
             .field("host", &"[REDACTED]")
             .field("port", &"[REDACTED]")
             .field("database", &"[REDACTED]")
+            .field("sqlite_path", &self.sqlite_path.as_ref().map(|_| "[REDACTED]"))
             .field("username", &"[REDACTED]")
             .field("password", &"[REDACTED]")
             .field("ssl", &self.ssl)
@@ -65,6 +71,8 @@ pub enum TargetKind {
     Postgresql,
     Mysql,
     Oracle,
+    SqlServer,
+    Sqlite,
 }
 
 pub struct RawConnectionInput<'a> {
@@ -79,16 +87,21 @@ pub struct RawConnectionInput<'a> {
 }
 
 /// Parse a DBeaver connection configuration (JDBC URL + structured fields + decrypted credentials)
-/// into a concrete target for PostgreSQL, MySQL, or Oracle, extracting any embedded URL credentials cleanly.
+/// into a concrete native target for PostgreSQL, MySQL, Oracle, SQL Server, or SQLite.
 pub fn parse_connection_target(input: RawConnectionInput<'_>) -> Result<ParsedTarget, UrlParseError> {
-    if input.kind == TargetKind::Oracle {
-        return parse_oracle_target(input);
+    match input.kind {
+        TargetKind::Oracle => return parse_oracle_target(input),
+        TargetKind::SqlServer => return parse_sqlserver_target(input),
+        TargetKind::Sqlite => return parse_sqlite_target(input),
+        TargetKind::Postgresql | TargetKind::Mysql => {}
     }
 
     let default_port: u16 = match input.kind {
         TargetKind::Postgresql => 5432,
         TargetKind::Mysql => 3306,
         TargetKind::Oracle => 1521,
+        TargetKind::SqlServer => 1433,
+        TargetKind::Sqlite => 0,
     };
 
     let mut host: Option<String> = input
@@ -218,6 +231,10 @@ pub fn parse_connection_target(input: RawConnectionInput<'_>) -> Result<ParsedTa
         port: port.unwrap_or(default_port),
         database,
         oracle_service_kind: None,
+        instance_name: None,
+        trust_server_certificate: false,
+        encrypt_strict: false,
+        sqlite_path: None,
         username,
         password,
         ssl,
@@ -419,6 +436,10 @@ fn parse_oracle_target(input: RawConnectionInput<'_>) -> Result<ParsedTarget, Ur
         port: port.unwrap_or(DEFAULT_ORACLE_PORT),
         database,
         oracle_service_kind: Some(service_kind.unwrap_or(OracleServiceKind::ServiceName)),
+        instance_name: None,
+        trust_server_certificate: false,
+        encrypt_strict: false,
+        sqlite_path: None,
         username,
         password,
         ssl,
@@ -426,6 +447,411 @@ fn parse_oracle_target(input: RawConnectionInput<'_>) -> Result<ParsedTarget, Ur
         raw_url: input.url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         url_embedded_secrets,
     })
+}
+
+/// Parse SQL Server JDBC URLs (`jdbc:sqlserver://host[\instance][:port];databaseName=...` and
+/// `jdbc:jtds:sqlserver://host[:port][/db];...`) together with DBeaver structured fields.
+fn parse_sqlserver_target(input: RawConnectionInput<'_>) -> Result<ParsedTarget, UrlParseError> {
+    const DEFAULT_MSSQL_PORT: u16 = 1433;
+    const SQL_BROWSER_PORT: u16 = 1434;
+
+    let mut host: Option<String> = input
+        .host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let mut port: Option<u16> = input
+        .port
+        .map(str::trim)
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p > 0);
+    let mut database: Option<String> = input
+        .database
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let mut instance_name: Option<String> = None;
+
+    // Extract inline `host\instance` from structured `host` if present
+    if let Some(h) = host.clone() {
+        if let Some((h_part, inst_part)) = h.split_once('\\') {
+            if !h_part.trim().is_empty() {
+                host = Some(h_part.trim().to_string());
+            }
+            if !inst_part.trim().is_empty() {
+                instance_name = Some(inst_part.trim().to_string());
+            }
+        }
+    }
+
+    let mut url_params: HashMap<String, String> = HashMap::new();
+    let mut url_user: Option<String> = None;
+    let mut url_password: Option<String> = None;
+    let mut url_embedded_secrets: Vec<String> = Vec::new();
+
+    if let Some(raw_url) = input.url.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw_url.to_ascii_lowercase();
+        if lower.starts_with("jdbc:jtds:sqlserver://") {
+            let rest = &raw_url["jdbc:jtds:sqlserver://".len()..];
+            let (head, params_part) = rest.split_once(';').unwrap_or((rest, ""));
+            let (host_port, db_part) = head.split_once('/').unwrap_or((head, ""));
+            let (h, p) = split_host_port(host_port);
+            if let Some(h) = h {
+                host = Some(h);
+            }
+            if let Some(p) = p {
+                port = Some(p);
+            }
+            if !db_part.trim().is_empty() {
+                database = Some(db_part.trim().to_string());
+            }
+            url_params = parse_sqlserver_params(params_part);
+        } else {
+            // Standard Microsoft JDBC URL: `jdbc:sqlserver://[serverName[\instanceName][:portNumber]][;property=value...]`
+            let rest = if lower.starts_with("jdbc:sqlserver://") {
+                &raw_url["jdbc:sqlserver://".len()..]
+            } else if lower.starts_with("sqlserver://") {
+                &raw_url["sqlserver://".len()..]
+            } else if lower.starts_with("mssql://") {
+                &raw_url["mssql://".len()..]
+            } else {
+                raw_url
+            };
+
+            let (head, params_part) = rest.split_once(';').unwrap_or((rest, ""));
+            let head = head.trim();
+            if !head.is_empty() {
+                if let Some((h_part, inst_and_port)) = head.split_once('\\') {
+                    if !h_part.trim().is_empty() {
+                        host = Some(h_part.trim().to_string());
+                    }
+                    let (inst, p) = split_host_port(inst_and_port);
+                    if let Some(inst) = inst.filter(|s| !s.is_empty()) {
+                        instance_name = Some(inst);
+                    }
+                    if let Some(p) = p {
+                        port = Some(p);
+                    }
+                } else {
+                    let (h, p) = split_host_port(head);
+                    if let Some(h) = h {
+                        host = Some(h);
+                    }
+                    if let Some(p) = p {
+                        port = Some(p);
+                    }
+                }
+            }
+            url_params = parse_sqlserver_params(params_part);
+        }
+    }
+
+    // Merge DBeaver properties + URL params (URL params take priority)
+    let mut merged: HashMap<String, String> = HashMap::new();
+    for (k, v) in input.properties {
+        merged.insert(k.to_ascii_lowercase(), v.clone());
+    }
+    for (k, v) in &url_params {
+        merged.insert(k.to_ascii_lowercase(), v.clone());
+    }
+
+    if let Some(s) = merged
+        .get("servername")
+        .or_else(|| merged.get("server"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if let Some((h_part, inst_part)) = s.split_once('\\') {
+            if !h_part.trim().is_empty() {
+                host = Some(h_part.trim().to_string());
+            }
+            if !inst_part.trim().is_empty() {
+                instance_name = Some(inst_part.trim().to_string());
+            }
+        } else {
+            host = Some(s.to_string());
+        }
+    }
+    if let Some(p) = merged
+        .get("portnumber")
+        .or_else(|| merged.get("port"))
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+    {
+        port = Some(p);
+    }
+    if let Some(inst) = merged
+        .get("instancename")
+        .or_else(|| merged.get("instance"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        instance_name = Some(inst.to_string());
+    }
+    if let Some(db) = merged
+        .get("databasename")
+        .or_else(|| merged.get("database"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        database = Some(db.to_string());
+    }
+
+    for key in ["user", "username", "uid"] {
+        if let Some(v) = get_param_ci(&url_params, key) {
+            if !v.is_empty() {
+                url_embedded_secrets.push(v.clone());
+                if url_user.is_none() {
+                    url_user = Some(v);
+                }
+            }
+        }
+    }
+    for key in ["password", "pwd", "pass"] {
+        if let Some(v) = get_param_ci(&url_params, key) {
+            if !v.is_empty() {
+                url_embedded_secrets.push(v.clone());
+                if url_password.is_none() {
+                    url_password = Some(v);
+                }
+            }
+        }
+    }
+
+    let saved_user = input
+        .credentials
+        .map(|c| c.user.as_str())
+        .filter(|s| !s.is_empty());
+    let saved_pass = input
+        .credentials
+        .map(|c| c.password.as_str())
+        .filter(|s| !s.is_empty());
+
+    let username = saved_user
+        .map(ToOwned::to_owned)
+        .or(url_user)
+        .or_else(|| {
+            merged
+                .get("user")
+                .or_else(|| merged.get("username"))
+                .cloned()
+        })
+        .unwrap_or_default();
+
+    let password = saved_pass
+        .map(ToOwned::to_owned)
+        .or(url_password)
+        .or_else(|| {
+            merged
+                .get("password")
+                .or_else(|| merged.get("pwd"))
+                .cloned()
+        })
+        .unwrap_or_default();
+
+    let mut encrypt_strict = false;
+    let ssl = if let Some(enc) = merged.get("encrypt").or_else(|| merged.get("ssl")) {
+        match enc.trim().to_ascii_lowercase().as_str() {
+            "strict" => {
+                encrypt_strict = true;
+                SslPreference::Require
+            }
+            "true" | "1" | "yes" | "mandatory" | "require" | "required" | "authenticate" => {
+                SslPreference::Require
+            }
+            "false" | "0" | "no" | "off" | "disable" | "disabled" => SslPreference::Disable,
+            "optional" | "request" | "prefer" | "preferred" => SslPreference::Prefer,
+            _ => SslPreference::Prefer,
+        }
+    } else {
+        SslPreference::Prefer
+    };
+
+    let trust_server_certificate = merged
+        .get("trustservercertificate")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+        .unwrap_or(false);
+
+    let resolved_host = host.unwrap_or_else(|| "localhost".to_string());
+    if resolved_host.is_empty() {
+        return Err(UrlParseError::InvalidUrl);
+    }
+
+    // If a named instance is set without an explicit TCP port, use SQL Browser UDP port 1434.
+    let resolved_port = match (port, &instance_name) {
+        (Some(p), _) => p,
+        (None, Some(_)) => SQL_BROWSER_PORT,
+        (None, None) => DEFAULT_MSSQL_PORT,
+    };
+
+    Ok(ParsedTarget {
+        host: resolved_host,
+        port: resolved_port,
+        database,
+        oracle_service_kind: None,
+        instance_name,
+        trust_server_certificate,
+        encrypt_strict,
+        sqlite_path: None,
+        username,
+        password,
+        ssl,
+        current_schema: None,
+        raw_url: input.url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        url_embedded_secrets,
+    })
+}
+
+/// Parse semicolon-delimited SQL Server JDBC properties, handling `{...}` escaped values (`}}` -> `}`).
+fn parse_sqlserver_params(params: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let bytes = params.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        while i < len && (bytes[i] == b';' || bytes[i].is_ascii_whitespace()) {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let key_start = i;
+        while i < len && bytes[i] != b'=' && bytes[i] != b';' {
+            i += 1;
+        }
+        let key = params[key_start..i].trim();
+        if i >= len || bytes[i] == b';' {
+            continue;
+        }
+        i += 1; // skip '='
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val = if i < len && bytes[i] == b'{' {
+            i += 1;
+            let mut buf = String::new();
+            while i < len {
+                if bytes[i] == b'}' {
+                    if i + 1 < len && bytes[i + 1] == b'}' {
+                        buf.push('}');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch = params[i..].chars().next().unwrap();
+                buf.push(ch);
+                i += ch.len_utf8();
+            }
+            while i < len && bytes[i] != b';' {
+                i += 1;
+            }
+            buf
+        } else {
+            let val_start = i;
+            while i < len && bytes[i] != b';' {
+                i += 1;
+            }
+            params[val_start..i].trim().to_string()
+        };
+
+        if !key.is_empty() {
+            map.insert(key.to_string(), val);
+        }
+    }
+
+    map
+}
+
+/// Parse SQLite JDBC URLs (`jdbc:sqlite:/path/to.db`, `jdbc:sqlite:C:\path\to.db`,
+/// `jdbc:sqlite:file:/path/to.db?mode=ro`) or DBeaver structured `database` file path.
+fn parse_sqlite_target(input: RawConnectionInput<'_>) -> Result<ParsedTarget, UrlParseError> {
+    let mut raw_path: Option<String> = None;
+
+    if let Some(raw_url) = input.url.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw_url.to_ascii_lowercase();
+        let after = if lower.starts_with("jdbc:sqlite:") {
+            &raw_url["jdbc:sqlite:".len()..]
+        } else if lower.starts_with("sqlite://") {
+            &raw_url["sqlite://".len()..]
+        } else if lower.starts_with("sqlite:") {
+            &raw_url["sqlite:".len()..]
+        } else {
+            raw_url
+        };
+
+        let cleaned = after.trim();
+        let (path_only, is_file_uri) = if cleaned.to_ascii_lowercase().starts_with("file:") {
+            let without_scheme = &cleaned[5..];
+            let without_query = without_scheme
+                .split_once('?')
+                .map(|(p, _)| p)
+                .unwrap_or(without_scheme);
+            (without_query, true)
+        } else {
+            (cleaned, false)
+        };
+
+        let decoded = if is_file_uri {
+            percent_decode_str(path_only).decode_utf8_lossy().into_owned()
+        } else {
+            path_only.to_string()
+        };
+
+        // Strip leading `//localhost/` or `/` before Windows drive letter (`file:///C:/...` -> `C:/...`)
+        let normalized = normalize_sqlite_file_path(&decoded);
+        if !normalized.is_empty() {
+            raw_path = Some(normalized);
+        }
+    }
+
+    if raw_path.is_none() {
+        raw_path = input
+            .database
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_sqlite_file_path);
+    }
+
+    let Some(path_str) = raw_path.filter(|s| !s.is_empty()) else {
+        return Err(UrlParseError::InvalidUrl);
+    };
+
+    if path_str.eq_ignore_ascii_case(":memory:") {
+        return Err(UrlParseError::InvalidUrl);
+    }
+
+    Ok(ParsedTarget {
+        host: "localhost".to_string(),
+        port: 0,
+        database: Some(path_str.clone()),
+        oracle_service_kind: None,
+        instance_name: None,
+        trust_server_certificate: false,
+        encrypt_strict: false,
+        sqlite_path: Some(PathBuf::from(&path_str)),
+        username: String::new(),
+        password: String::new(),
+        ssl: SslPreference::Disable,
+        current_schema: None,
+        raw_url: input.url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        url_embedded_secrets: Vec::new(),
+    })
+}
+
+fn normalize_sqlite_file_path(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if let Some(rest) = s.strip_prefix("//localhost/") {
+        s = format!("/{rest}");
+    }
+    // Handle URI-encoded Windows drive path like `/C:/Users/db.sqlite`
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        s = s[1..].to_string();
+    }
+    s
 }
 
 fn split_host_port(host_port: &str) -> (Option<String>, Option<u16>) {
@@ -524,6 +950,8 @@ fn parse_jdbc_or_native_url(raw: &str, kind: TargetKind) -> Option<ExtractedUrl>
             TargetKind::Postgresql => "postgresql",
             TargetKind::Mysql => "mysql",
             TargetKind::Oracle => "oracle",
+            TargetKind::SqlServer => "sqlserver",
+            TargetKind::Sqlite => "sqlite",
         };
         format!("{scheme}://{stripped}")
     };
@@ -643,7 +1071,7 @@ fn resolve_ssl_preference(kind: TargetKind, props: &HashMap<String, String>) -> 
             }
             SslPreference::Prefer
         }
-        TargetKind::Oracle => SslPreference::Disable,
+        TargetKind::Oracle | TargetKind::SqlServer | TargetKind::Sqlite => SslPreference::Disable,
     }
 }
 
@@ -831,5 +1259,116 @@ mod tests {
         assert_eq!(structured.host, "10.0.2.10");
         assert_eq!(structured.database.as_deref(), Some("XE"));
         assert_eq!(structured.oracle_service_kind, Some(OracleServiceKind::Sid));
+    }
+
+    #[test]
+    fn parses_sqlserver_jdbc_jtds_named_instance_and_escaped_password() {
+        let empty = HashMap::new();
+
+        // 1. Standard Microsoft JDBC URL with escaped password & trustServerCertificate
+        let ms = parse_connection_target(RawConnectionInput {
+            kind: TargetKind::SqlServer,
+            url: Some("jdbc:sqlserver://sql.corp.internal:1433;databaseName=SalesDB;encrypt=true;trustServerCertificate=true;user=mssql_ro;password={P;ass}}Word!}"),
+            host: None,
+            port: None,
+            database: None,
+            properties: &empty,
+            provider_properties: &empty,
+            credentials: None,
+        })
+        .expect("mssql url should parse");
+        assert_eq!(ms.host, "sql.corp.internal");
+        assert_eq!(ms.port, 1433);
+        assert_eq!(ms.database.as_deref(), Some("SalesDB"));
+        assert_eq!(ms.username, "mssql_ro");
+        assert_eq!(ms.password, "P;ass}Word!");
+        assert_eq!(ms.ssl, SslPreference::Require);
+        assert!(ms.trust_server_certificate);
+        assert!(!ms.encrypt_strict);
+        assert!(ms.url_embedded_secrets.contains(&"P;ass}Word!".to_string()));
+
+        // 2. Named instance without explicit port -> defaults to SQL Browser 1434
+        let named = parse_connection_target(RawConnectionInput {
+            kind: TargetKind::SqlServer,
+            url: Some("jdbc:sqlserver://win-sql\\SQLEXPRESS;databaseName=Inventory;encrypt=strict"),
+            host: None,
+            port: None,
+            database: None,
+            properties: &empty,
+            provider_properties: &empty,
+            credentials: None,
+        })
+        .expect("named instance url should parse");
+        assert_eq!(named.host, "win-sql");
+        assert_eq!(named.instance_name.as_deref(), Some("SQLEXPRESS"));
+        assert_eq!(named.port, 1434);
+        assert_eq!(named.database.as_deref(), Some("Inventory"));
+        assert!(named.encrypt_strict);
+
+        // 3. jTDS URL
+        let jtds = parse_connection_target(RawConnectionInput {
+            kind: TargetKind::SqlServer,
+            url: Some("jdbc:jtds:sqlserver://legacy-sql.internal:1433/ERP;ssl=off"),
+            host: None,
+            port: None,
+            database: None,
+            properties: &empty,
+            provider_properties: &empty,
+            credentials: None,
+        })
+        .expect("jtds url should parse");
+        assert_eq!(jtds.host, "legacy-sql.internal");
+        assert_eq!(jtds.port, 1433);
+        assert_eq!(jtds.database.as_deref(), Some("ERP"));
+        assert_eq!(jtds.ssl, SslPreference::Disable);
+    }
+
+    #[test]
+    fn parses_sqlite_jdbc_and_file_uri_and_rejects_memory() {
+        let empty = HashMap::new();
+
+        let unix = parse_connection_target(RawConnectionInput {
+            kind: TargetKind::Sqlite,
+            url: Some("jdbc:sqlite:/var/data/app.sqlite"),
+            host: None,
+            port: None,
+            database: None,
+            properties: &empty,
+            provider_properties: &empty,
+            credentials: None,
+        })
+        .expect("unix sqlite path should parse");
+        assert_eq!(
+            unix.sqlite_path.as_deref(),
+            Some(std::path::Path::new("/var/data/app.sqlite"))
+        );
+
+        let win_uri = parse_connection_target(RawConnectionInput {
+            kind: TargetKind::Sqlite,
+            url: Some("jdbc:sqlite:file:/C:/Users/demo/my%20app.db?mode=ro"),
+            host: None,
+            port: None,
+            database: None,
+            properties: &empty,
+            provider_properties: &empty,
+            credentials: None,
+        })
+        .expect("win uri sqlite path should parse");
+        assert_eq!(
+            win_uri.sqlite_path.as_deref(),
+            Some(std::path::Path::new("C:/Users/demo/my app.db"))
+        );
+
+        let mem = parse_connection_target(RawConnectionInput {
+            kind: TargetKind::Sqlite,
+            url: Some("jdbc:sqlite::memory:"),
+            host: None,
+            port: None,
+            database: None,
+            properties: &empty,
+            provider_properties: &empty,
+            credentials: None,
+        });
+        assert!(mem.is_err());
     }
 }

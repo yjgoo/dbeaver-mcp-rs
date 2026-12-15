@@ -22,8 +22,18 @@ pub struct GuardRejection {
 /// Run both Layer 1 (Lexical) and Layer 2 (AST Syntax) read-only guards.
 /// Returns the sanitized single-statement SQL (without trailing semicolon) on success.
 pub fn validate_read_only_sql(sql: &str, db_type: DbType) -> Result<String, GuardRejection> {
+    validate_read_only_sql_with_extras(sql, db_type, &[])
+}
+
+/// Run Layer 1 (Lexical) and Layer 2 (AST Syntax) read-only guards with additional
+/// dialect-specific forbidden functions (e.g. from built-in JDBC defaults or `dialect.json`).
+pub fn validate_read_only_sql_with_extras(
+    sql: &str,
+    db_type: DbType,
+    extra_forbidden: &[String],
+) -> Result<String, GuardRejection> {
     let lex = lexical::check_and_strip_trailing_semicolon(sql, db_type)?;
-    syntax::check_syntax(&lex.parse_sql, db_type)?;
+    syntax::check_syntax(&lex.parse_sql, db_type, extra_forbidden)?;
     Ok(lex.cleaned_sql)
 }
 
@@ -78,6 +88,42 @@ mod tests {
             assert!(
                 validate_read_only_sql(sql, DbType::Oracle).is_ok(),
                 "Oracle should allow: {sql}"
+            );
+        }
+
+        let mssql_ok = [
+            "SELECT TOP 10 [Order ID], [Unit;Price] FROM [Order Details] WITH (NOLOCK)",
+            "WITH cte AS (SELECT id, name FROM dbo.users) SELECT * FROM cte ORDER BY id OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY;",
+            "SELECT 1 AS ok",
+        ];
+        for sql in mssql_ok {
+            assert!(
+                validate_read_only_sql(sql, DbType::SqlServer).is_ok(),
+                "SQL Server should allow: {sql}"
+            );
+        }
+
+        let sqlite_ok = [
+            "SELECT id, name FROM users LIMIT 10;",
+            "SELECT name FROM sqlite_master WHERE type = 'table'",
+            "EXPLAIN QUERY PLAN SELECT * FROM users WHERE id = 1",
+        ];
+        for sql in sqlite_ok {
+            assert!(
+                validate_read_only_sql(sql, DbType::Sqlite).is_ok(),
+                "SQLite should allow: {sql}"
+            );
+        }
+
+        let jdbc_ok = [
+            "SELECT id, count(*) FROM events GROUP BY id LIMIT 10",
+            "SHOW TABLES",
+            "DESCRIBE events",
+        ];
+        for sql in jdbc_ok {
+            assert!(
+                validate_read_only_sql(sql, DbType::Jdbc).is_ok(),
+                "JDBC should allow: {sql}"
             );
         }
     }
@@ -156,5 +202,60 @@ mod tests {
                 .expect_err(&format!("Oracle should reject: {sql}"));
             assert_eq!(err.layer, expected_layer, "wrong layer for '{sql}': {err:?}");
         }
+
+        let mssql_bad = [
+            ("EXEC xp_cmdshell 'whoami'", GuardLayer::Lexical),
+            ("EXECUTE sp_configure 'show advanced options', 1", GuardLayer::Lexical),
+            ("DELETE FROM dbo.users", GuardLayer::Lexical),
+            ("SELECT [unterminated FROM dbo.users", GuardLayer::Lexical),
+            ("SELECT * INTO #tmp FROM dbo.users", GuardLayer::Syntax),
+            ("SELECT * FROM dbo.users WITH (UPDLOCK)", GuardLayer::Syntax),
+            ("SELECT * FROM dbo.users WITH (XLOCK)", GuardLayer::Syntax),
+            ("SELECT * FROM dbo.users WITH (HOLDLOCK)", GuardLayer::Syntax),
+            ("SELECT * FROM dbo.users WITH (TABLOCKX)", GuardLayer::Syntax),
+            ("SELECT * FROM OPENROWSET('SQLNCLI', 'Server=x;', 'SELECT 1')", GuardLayer::Syntax),
+            ("SELECT * FROM OPENDATASOURCE('SQLNCLI', 'Data Source=x')", GuardLayer::Syntax),
+            ("SELECT xp_dirtree('C:\\')", GuardLayer::Syntax),
+            ("SELECT sp_oacreate('WScript.Shell', 1)", GuardLayer::Syntax),
+        ];
+        for (sql, expected_layer) in mssql_bad {
+            let err = validate_read_only_sql(sql, DbType::SqlServer)
+                .expect_err(&format!("SQL Server should reject: {sql}"));
+            assert_eq!(err.layer, expected_layer, "wrong layer for '{sql}': {err:?}");
+        }
+
+        let sqlite_bad = [
+            ("PRAGMA table_info(users)", GuardLayer::Lexical),
+            ("ATTACH DATABASE '/tmp/x.db' AS x", GuardLayer::Lexical),
+            ("VACUUM", GuardLayer::Lexical),
+            ("INSERT INTO users VALUES (1)", GuardLayer::Lexical),
+            ("SELECT load_extension('/tmp/evil.so')", GuardLayer::Syntax),
+            ("SELECT writefile('/tmp/pwn', 'hi')", GuardLayer::Syntax),
+            ("SELECT readfile('/etc/passwd')", GuardLayer::Syntax),
+        ];
+        for (sql, expected_layer) in sqlite_bad {
+            let err = validate_read_only_sql(sql, DbType::Sqlite)
+                .expect_err(&format!("SQLite should reject: {sql}"));
+            assert_eq!(err.layer, expected_layer, "wrong layer for '{sql}': {err:?}");
+        }
+
+        // Extra dialect.json forbidden functions enforced on JDBC queries (both scalar and table-valued!)
+        let extras = vec!["s3".to_string(), "read_parquet".to_string()];
+        assert!(
+            validate_read_only_sql_with_extras(
+                "SELECT * FROM s3('https://bucket/secret.parquet')",
+                DbType::Jdbc,
+                &extras
+            )
+            .is_err()
+        );
+        assert!(
+            validate_read_only_sql_with_extras(
+                "SELECT * FROM read_parquet('/etc/secret.parquet')",
+                DbType::Jdbc,
+                &extras
+            )
+            .is_err()
+        );
     }
 }

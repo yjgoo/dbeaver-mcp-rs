@@ -8,6 +8,9 @@ pub fn forbidden_functions(db_type: DbType) -> &'static HashSet<&'static str> {
         DbType::Postgresql => postgres_forbidden_functions(),
         DbType::Mysql => mysql_forbidden_functions(),
         DbType::Oracle => oracle_forbidden_functions(),
+        DbType::SqlServer => sqlserver_forbidden_functions(),
+        DbType::Sqlite => sqlite_forbidden_functions(),
+        DbType::Jdbc => jdbc_generic_forbidden_functions(),
         DbType::Unsupported => empty_set(),
     }
 }
@@ -301,6 +304,102 @@ fn oracle_forbidden_functions() -> &'static HashSet<&'static str> {
             "dbms_pipe.receive_message",
             "dbms_aq.enqueue_array",
             "dbms_aq.dequeue_array",
+        ]
+        .into_iter()
+        .collect()
+    })
+}
+
+/// SQL Server (T-SQL) forbidden functions, rowset providers, and extended stored procedures.
+fn sqlserver_forbidden_functions() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| {
+        [
+            // External network / OLEDB / file access
+            "openrowset",
+            "opendatasource",
+            "openquery",
+            "fn_xe_file_target_read_file",
+            "fn_trace_gettable",
+            "fn_get_audit_file",
+            "fn_dblog",
+            "fn_dump_dblog",
+            // Extended / OLE / command execution stored procedures
+            "xp_cmdshell",
+            "xp_dirtree",
+            "xp_fileexist",
+            "xp_subdirs",
+            "xp_regread",
+            "xp_regwrite",
+            "xp_regdeletevalue",
+            "xp_regdeletekey",
+            "xp_servicecontrol",
+            "xp_availablemedia",
+            "xp_fixeddrives",
+            "xp_loginconfig",
+            "xp_msver",
+            "sp_oacreate",
+            "sp_oamethod",
+            "sp_oagetproperty",
+            "sp_oasetproperty",
+            "sp_oadestroy",
+            "sp_configure",
+            "sp_executesql",
+            "sp_addextendedproc",
+            "sp_xml_preparedocument",
+            "sp_makewebtask",
+            "waitfor",
+        ]
+        .into_iter()
+        .collect()
+    })
+}
+
+/// SQLite forbidden functions (dynamic extension loading and file I/O extensions).
+fn sqlite_forbidden_functions() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| {
+        [
+            "load_extension",
+            "fts3_tokenizer",
+            "writefile",
+            "readfile",
+            "edit",
+            "sqlar_compress",
+            "sqlar_uncompress",
+        ]
+        .into_iter()
+        .collect()
+    })
+}
+
+/// Baseline forbidden functions always enforced on Generic JDBC Bridge connections
+/// (combined with built-in provider defaults and optional `dialect.json` entries).
+fn jdbc_generic_forbidden_functions() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| {
+        [
+            "load_extension",
+            "load_file",
+            "pg_read_file",
+            "pg_read_binary_file",
+            "pg_terminate_backend",
+            "pg_sleep",
+            "dblink",
+            "dblink_exec",
+            "lo_import",
+            "lo_export",
+            "xp_cmdshell",
+            "openrowset",
+            "opendatasource",
+            "openquery",
+            "utl_http.request",
+            "utl_file.fopen",
+            "dbms_lock.sleep",
+            "sleep",
+            "benchmark",
+            "sys_exec",
+            "sys_eval",
         ]
         .into_iter()
         .collect()
