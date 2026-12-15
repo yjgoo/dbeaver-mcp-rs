@@ -1,8 +1,8 @@
 # dbeaver-mcp-rs
 
-> **`rs` = Rust & Security** — A privacy-first, pure-Rust [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that lets AI tools run strictly **read-only SQL** against your local [DBeaver](https://dbeaver.io/) PostgreSQL and MySQL connections **without exposing connection URLs, hostnames, ports, database names, usernames, or passwords to the LLM**.
+> **`rs` = Rust & Security** — A privacy-first, pure-Rust [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that lets AI tools run strictly **read-only SQL** against your local [DBeaver](https://dbeaver.io/) PostgreSQL and MySQL connections (including multi-hop SSH tunnels) **without exposing connection URLs, credentials, or sensitive PII/secrets in query results to the LLM**.
 
-Inspired by [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp), rebuilt from scratch in Rust: a single ~10 MB native executable with instant cold start, zero JVM or OpenSSL dependencies, and privacy enforced at both the type level and error-redaction layer.
+Inspired by [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp), rebuilt from scratch in Rust: a single ~15 MB native executable with instant cold start, zero JVM or OpenSSL dependencies, and privacy enforced across connection listings, error redaction, and query-result masking.
 
 ---
 
@@ -16,7 +16,7 @@ Inspired by [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp
 | **Credential Handling** | Decrypts saved credentials file | Decrypts `credentials-config.json` (AES-128-CBC) strictly in memory and resolves URL-embedded credentials seamlessly; custom `Debug` impls redact all sensitive fields (`[REDACTED]`) with zero credential logging |
 | **Read-Only Guardrails** | 4-layer read-only protection | Full **4-layer read-only protection** plus blocking MySQL `/*!...*/` executable comments, `INTO OUTFILE/DUMPFILE`, `:=` session variable assignment, `SHOW VARIABLES`, and 100+ dangerous functions |
 | **Access Scoping** | Exposes every connection in the workspace | Optional `DBEAVERMCP_ALLOWED_CONNECTIONS` / `DBEAVERMCP_DENIED_CONNECTIONS` allowlist and denylist filtering |
-| **Runtime Footprint** | ~90 MB bundle (with JRE), 256 MB default heap cap | **~10 MB standalone native binary**, pure Rust + `rustls`, zero external runtime dependencies |
+| **Runtime Footprint** | ~90 MB bundle (with JRE), 256 MB default heap cap | **~15 MB standalone native binary**, pure Rust + `rustls` + `russh`, zero external runtime dependencies |
 
 ---
 
@@ -184,7 +184,7 @@ Edit `~/.gemini/config/mcp_config.json` (on Windows: `C:\Users\<user>\.gemini\co
 }
 ```
 
-Optionally restrict exposed connections or point to an isolated workspace via `env`:
+Optionally restrict exposed connections, tune masking, or point to an isolated workspace via `env`:
 
 ```json
 {
@@ -193,7 +193,9 @@ Optionally restrict exposed connections or point to an isolated workspace via `e
       "command": "D:\\projects\\dbeaver-mcp-rs\\target\\release\\dbeaver-mcp-rs.exe",
       "env": {
         "DBEAVERMCP_ALLOWED_CONNECTIONS": "dev-mysql,test-pg",
-        "DBEAVERMCP_QUERY_TIMEOUT_SECONDS": "15"
+        "DBEAVERMCP_QUERY_TIMEOUT_SECONDS": "15",
+        "DBEAVERMCP_MASKING_MODE": "standard",
+        "DBEAVERMCP_MASKING_EXTRA_COLUMNS": "salary,tax_no"
       }
     }
   }
@@ -245,16 +247,20 @@ Takes no arguments. Reads the DBeaver workspace dynamically on each call (no ser
 | `timeoutInSeconds` | No | `30` | Whole-call timeout in seconds, including connecting (`1..=configured max`) |
 | `maxRows` | No | `200` | Maximum rows returned per statement (`1..=5000`) |
 
-Returns compact JSON with one result per statement (a failing statement does not abort subsequent statements):
+Returns compact JSON with one result per statement (a failing statement does not abort subsequent statements). When sensitive data masking modifies any cell, `maskedValues` reports how many cells were masked:
 
 ```json
 {
   "results": [
     {
-      "columns": ["id", "status"],
-      "rows": [[1, "PAID"], [2, "PENDING"]],
+      "columns": ["id", "phone", "email", "status"],
+      "rows": [
+        [1, "138****5678", "a***@example.com", "PAID"],
+        [2, "139****4321", "b***@example.com", "PENDING"]
+      ],
       "truncated": true,
-      "rowLimit": 2
+      "rowLimit": 2,
+      "maskedValues": 4
     },
     {
       "error": {
@@ -283,9 +289,9 @@ Every option can be set via an environment variable or a `--key=value` CLI flag 
 | `DBEAVERMCP_QUERY_TIMEOUT_SECONDS` | `--dbeavermcp.query.timeout-seconds` | `30` | Default and maximum whole-call timeout (seconds) |
 | `DBEAVERMCP_SSH_CONNECT_TIMEOUT_SECONDS` | `--dbeavermcp.ssh.connect-timeout-seconds` | `15` | Connect/auth timeout per SSH hop (seconds) |
 | `DBEAVERMCP_MASKING_MODE` | `--dbeavermcp.masking.mode` / `--masking-mode` | `standard` | Sensitive data masking mode: `standard`, `strict`, or `off` |
-| `DBEAVERMCP_MASKING_EXTRA_COLUMNS` | `--dbeavermcp.masking.extra-columns` | *(empty)* | Comma-separated additional column names/substrings to redact as `[REDACTED]` |
-| `DBEAVERMCP_MASKING_ALLOW_COLUMNS` | `--dbeavermcp.masking.allow-columns` | *(empty)* | Comma-separated column names explicitly exempted from masking |
-| `DBEAVERMCP_MASKING_EXTRA_REGEX` | `--dbeavermcp.masking.extra-regex` | *(empty)* | Custom regex pattern(s) (separated by `;;`) to redact in string values |
+| `DBEAVERMCP_MASKING_EXTRA_COLUMNS` | `--dbeavermcp.masking.extra-columns` / `--masking-extra-columns` | *(empty)* | Comma-separated additional column names/substrings to redact as `[REDACTED]` |
+| `DBEAVERMCP_MASKING_ALLOW_COLUMNS` | `--dbeavermcp.masking.allow-columns` / `--masking-allow-columns` | *(empty)* | Comma-separated column names explicitly exempted from masking |
+| `DBEAVERMCP_MASKING_EXTRA_REGEX` | `--dbeavermcp.masking.extra-regex` / `--masking-extra-regex` | *(empty)* | Custom regex pattern(s) (separated by `;;`) to redact in string values |
 | `DBEAVERMCP_QUERY_MAX_STATEMENTS` | `--dbeavermcp.query.max-statements` | `50` | Maximum statements per call |
 | `DBEAVERMCP_QUERY_MAX_VALUE_LENGTH` | `--dbeavermcp.query.max-value-length` | `65536` | Max characters (or bytes before Base64) kept per cell |
 
@@ -295,6 +301,9 @@ Every option can be set via an environment variable or a `--key=value` CLI flag 
 
 ```text
 dbeaver-mcp-rs/
+├── .github/workflows/
+│   ├── ci.yml                # Cross-platform CI (Windows / Linux / macOS)
+│   └── release.yml           # Automated 4-platform GitHub Releases + SHA256SUMS.txt
 ├── Cargo.toml
 ├── src/
 │   ├── main.rs               # Entrypoint: loads config and runs the MCP stdio server
