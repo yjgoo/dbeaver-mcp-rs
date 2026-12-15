@@ -1,6 +1,6 @@
 [package]
 name = "dbeaver-mcp-rs"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "Privacy-first Rust MCP server for running read-only SQL via local DBeaver connections without exposing URLs or credentials"
 license = "MIT"

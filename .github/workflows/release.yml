@@ -7,15 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create/publish (e.g. v0.1.0)"
+        description: "Release tag to create/publish (e.g. v0.4.1)"
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  MCP_PUBLISHER_VERSION: v1.8.31
 
 jobs:
   prepare:
@@ -23,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
     steps:
       - name: Determine tag name
         id: resolve
@@ -34,10 +36,12 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
-            echo "Invalid release tag '${TAG}'. Expected semver tag like v0.1.0." >&2
+            echo "Invalid release tag '${TAG}'. Expected semver tag like v0.4.1." >&2
             exit 1
           fi
+          VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
 
   test:
     name: Verify tests (${{ matrix.os }})
@@ -116,8 +120,9 @@ jobs:
         run: |
           $tag = "${{ needs.prepare.outputs.tag }}"
           $pkgDir = "dbeaver-mcp-rs-$tag-${{ matrix.platform }}"
-          New-Item -ItemType Directory -Force -Path $pkgDir, "dist" | Out-Null
+          New-Item -ItemType Directory -Force -Path $pkgDir, "dist", "raw-bin" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$pkgDir/"
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "raw-bin/dbeaver-mcp-rs-${{ matrix.platform }}.exe"
           Copy-Item "README.md", "README.es.md", "README.ja.md", "README.ko.md", "README.ru.md", "README.zh-CN.md", "LICENSE" "$pkgDir/"
           Compress-Archive -Path $pkgDir -DestinationPath "dist/$pkgDir.zip" -Force
 
@@ -128,9 +133,11 @@ jobs:
           set -euo pipefail
           TAG="${{ needs.prepare.outputs.tag }}"
           PKG_DIR="dbeaver-mcp-rs-${TAG}-${{ matrix.platform }}"
-          mkdir -p "${PKG_DIR}" dist
+          mkdir -p "${PKG_DIR}" dist raw-bin
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${PKG_DIR}/"
           chmod +x "${PKG_DIR}/${{ matrix.bin }}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "raw-bin/dbeaver-mcp-rs-${{ matrix.platform }}"
+          chmod +x "raw-bin/dbeaver-mcp-rs-${{ matrix.platform }}"
           cp README.md README.es.md README.ja.md README.ko.md README.ru.md README.zh-CN.md LICENSE "${PKG_DIR}/"
           tar -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
 
@@ -141,29 +148,94 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  release:
-    name: Publish GitHub Release
+      - name: Upload raw binary for universal MCPB bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-bin-${{ matrix.platform }}
+          path: raw-bin/*
+          if-no-files-found: error
+
+  package-mcpb:
+    name: Package universal MCPB bundle
     needs: [prepare, build]
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download all release archives
+      - name: Download raw binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: raw-bin-*
+          path: raw-bins
+          merge-multiple: true
+
+      - name: Build universal cross-platform .mcpb bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.prepare.outputs.tag }}"
+          VERSION="${{ needs.prepare.outputs.version }}"
+
+          mkdir -p mcpb-staging/bin dist
+
+          # Create a macOS universal binary (arm64 + x86_64) via lipo
+          lipo -create \
+            raw-bins/dbeaver-mcp-rs-macos-arm64 \
+            raw-bins/dbeaver-mcp-rs-macos-x64 \
+            -output mcpb-staging/bin/dbeaver-mcp-rs-darwin
+          chmod +x mcpb-staging/bin/dbeaver-mcp-rs-darwin
+
+          cp raw-bins/dbeaver-mcp-rs-linux-x64 mcpb-staging/bin/dbeaver-mcp-rs-linux
+          chmod +x mcpb-staging/bin/dbeaver-mcp-rs-linux
+
+          cp raw-bins/dbeaver-mcp-rs-windows-x64.exe mcpb-staging/bin/dbeaver-mcp-rs-win32.exe
+
+          jq --arg v "${VERSION}" '.version = $v' mcpb/manifest.template.json > mcpb-staging/manifest.json
+          cp README.md LICENSE mcpb-staging/
+
+          (cd mcpb-staging && zip -r -9 "../dist/dbeaver-mcp-rs-${TAG}.mcpb" .)
+          ls -lh "dist/dbeaver-mcp-rs-${TAG}.mcpb"
+
+      - name: Upload MCPB bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-mcpb
+          path: dist/*.mcpb
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [prepare, build, package-mcpb]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      mcpb_sha256: ${{ steps.checksums.outputs.mcpb_sha256 }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release archives and MCPB bundle
         uses: actions/download-artifact@v4
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt and capture MCPB SHA-256
+        id: checksums
         shell: bash
         working-directory: dist
         run: |
           set -euo pipefail
+          TAG="${{ needs.prepare.outputs.tag }}"
           sha256sum dbeaver-mcp-rs-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          MCPB_SHA256="$(sha256sum "dbeaver-mcp-rs-${TAG}.mcpb" | awk '{print $1}')"
+          echo "mcpb_sha256=${MCPB_SHA256}" >> "${GITHUB_OUTPUT}"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -175,3 +247,92 @@ jobs:
           files: |
             dist/dbeaver-mcp-rs-*
             dist/SHA256SUMS.txt
+
+  publish-mcp-registry:
+    name: Publish to Official MCP Registry
+    needs: [prepare, release]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Download and verify mcp-publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+
+          tar -xzf "$archive" mcp-publisher
+          chmod +x ./mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+          ./mcp-publisher --version
+
+      - name: Render and validate server.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.prepare.outputs.tag }}"
+          VERSION="${{ needs.prepare.outputs.version }}"
+          SHA256="${{ needs.release.outputs.mcpb_sha256 }}"
+          MCPB_URL="https://github.com/yjgoo/dbeaver-mcp-rs/releases/download/${TAG}/dbeaver-mcp-rs-${TAG}.mcpb"
+
+          jq \
+            --arg ver "${VERSION}" \
+            --arg url "${MCPB_URL}" \
+            --arg sha "${SHA256}" \
+            '.version = $ver | .packages[0].version = $ver | .packages[0].identifier = $url | .packages[0].fileSha256 = $sha' \
+            server.json > server.rendered.json
+          mv server.rendered.json server.json
+          cat server.json
+
+          ./mcp-publisher validate
+
+      - name: Wait for GitHub Release MCPB asset to be publicly reachable
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.prepare.outputs.tag }}"
+          MCPB_URL="https://github.com/yjgoo/dbeaver-mcp-rs/releases/download/${TAG}/dbeaver-mcp-rs-${TAG}.mcpb"
+          for i in $(seq 1 24); do
+            STATUS="$(curl -sS -o /dev/null -w '%{http_code}' -I "${MCPB_URL}" || echo 000)"
+            echo "Attempt ${i}: HEAD ${MCPB_URL} -> HTTP ${STATUS}"
+            if [[ "${STATUS}" == "200" || "${STATUS}" == "302" ]]; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Timed out waiting for ${MCPB_URL} to become accessible" >&2
+          exit 1
+
+      - name: Authenticate via GitHub OIDC and publish to registry.modelcontextprotocol.io
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish --skip-existing
+
+      - name: Verify server is live on registry.modelcontextprotocol.io
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.prepare.outputs.version }}"
+          curl --fail --silent --show-error \
+            "https://registry.modelcontextprotocol.io/v0.1/servers/io.github.yjgoo%2Fdbeaver-mcp-rs/versions/${VERSION}" \
+            | jq '{name: .server.name, version: .server.version, status: ._meta."io.modelcontextprotocol.registry/official".status, isLatest: ._meta."io.modelcontextprotocol.registry/official".isLatest}'

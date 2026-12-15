@@ -1,0 +1,98 @@
+{
+  "manifest_version": "0.3",
+  "name": "dbeaver-mcp-rs",
+  "display_name": "DBeaver MCP (Rust & Security)",
+  "version": "__VERSION__",
+  "description": "Privacy-first Rust MCP for read-only DBeaver SQL with auto PII masking, SSH tunnels & JDBC Bridge",
+  "long_description": "A privacy-first Rust Model Context Protocol (MCP) server for running strictly read-only SQL queries against local DBeaver connections. Features native pure-Rust engines for PostgreSQL, MySQL/MariaDB, Oracle, SQL Server, and SQLite, plus an embedded Generic JDBC Bridge for other DBeaver-supported databases, multi-hop SSH tunnels, 4-layer read-only SQL guardrails, end-to-end error secret redaction, and automatic sensitive PII masking on query results.",
+  "author": {
+    "name": "yjgoo",
+    "url": "https://github.com/yjgoo"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yjgoo/dbeaver-mcp-rs"
+  },
+  "homepage": "https://github.com/yjgoo/dbeaver-mcp-rs",
+  "documentation": "https://github.com/yjgoo/dbeaver-mcp-rs#readme",
+  "support": "https://github.com/yjgoo/dbeaver-mcp-rs/issues",
+  "license": "MIT",
+  "keywords": [
+    "dbeaver",
+    "sql",
+    "database",
+    "postgresql",
+    "mysql",
+    "oracle",
+    "sqlserver",
+    "sqlite",
+    "jdbc",
+    "ssh",
+    "security",
+    "privacy",
+    "read-only"
+  ],
+  "server": {
+    "type": "binary",
+    "entry_point": "bin/dbeaver-mcp-rs-linux",
+    "mcp_config": {
+      "command": "${__dirname}/bin/dbeaver-mcp-rs-linux",
+      "args": [],
+      "env": {
+        "DBEAVERMCP_MASKING_MODE": "${user_config.masking_mode}",
+        "DBEAVERMCP_ALLOWED_CONNECTIONS": "${user_config.allowed_connections}",
+        "DBEAVERMCP_DBEAVER_WORKSPACE_DIR": "${user_config.workspace_dir}"
+      },
+      "platform_overrides": {
+        "win32": {
+          "command": "${__dirname}/bin/dbeaver-mcp-rs-win32.exe",
+          "args": []
+        },
+        "darwin": {
+          "command": "${__dirname}/bin/dbeaver-mcp-rs-darwin",
+          "args": []
+        }
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "list_available_connections",
+      "description": "Lists available DBeaver connections using only safe identifiers and availability metadata without exposing URLs, hosts, or credentials."
+    },
+    {
+      "name": "execute_read_only_query",
+      "description": "Runs one or more read-only SQL statements on a DBeaver connection under 4-layer read-only protection with automatic PII masking and secret redaction."
+    }
+  ],
+  "compatibility": {
+    "platforms": [
+      "darwin",
+      "win32",
+      "linux"
+    ]
+  },
+  "user_config": {
+    "masking_mode": {
+      "type": "string",
+      "title": "Sensitive Data Masking Mode",
+      "description": "Masking level for query results: standard (default), strict, or off.",
+      "default": "standard",
+      "required": false
+    },
+    "allowed_connections": {
+      "type": "string",
+      "title": "Allowed Connections (Optional)",
+      "description": "Optional comma-separated allowlist of DBeaver connection names to expose.",
+      "default": "",
+      "required": false
+    },
+    "workspace_dir": {
+      "type": "directory",
+      "title": "DBeaver Workspace Directory (Optional)",
+      "description": "Optional override path to your local DBeaver workspace6 directory (leave empty for auto-detection).",
+      "default": "",
+      "required": false
+    }
+  }
+}

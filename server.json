@@ -1,0 +1,51 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.yjgoo/dbeaver-mcp-rs",
+  "title": "DBeaver MCP (Rust & Security)",
+  "description": "Privacy-first Rust MCP for read-only DBeaver SQL with auto PII masking, SSH tunnels & JDBC Bridge",
+  "version": "0.4.1",
+  "websiteUrl": "https://github.com/yjgoo/dbeaver-mcp-rs",
+  "repository": {
+    "url": "https://github.com/yjgoo/dbeaver-mcp-rs",
+    "source": "github",
+    "id": "1497322989"
+  },
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/yjgoo/dbeaver-mcp-rs/releases/download/v0.4.1/dbeaver-mcp-rs-v0.4.1.mcpb",
+      "version": "0.4.1",
+      "fileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "DBEAVERMCP_MASKING_MODE",
+          "description": "Sensitive data masking mode for query results (standard, strict, or off)",
+          "default": "standard",
+          "choices": [
+            "standard",
+            "strict",
+            "off"
+          ],
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "DBEAVERMCP_ALLOWED_CONNECTIONS",
+          "description": "Optional comma-separated allowlist of DBeaver connection names to expose",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "DBEAVERMCP_DBEAVER_WORKSPACE_DIR",
+          "description": "Optional override path to your local DBeaver workspace6 directory",
+          "format": "filepath",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

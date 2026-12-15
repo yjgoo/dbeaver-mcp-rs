@@ -106,10 +106,8 @@ impl AppConfig {
     {
         let mut cfg = Self::default();
 
-        if let Ok(v) = env::var("DBEAVERMCP_DBEAVER_WORKSPACE_DIR")
-            && !v.trim().is_empty()
-        {
-            cfg.workspace_dir = PathBuf::from(v.trim());
+        if let Some(v) = env_non_empty("DBEAVERMCP_DBEAVER_WORKSPACE_DIR") {
+            cfg.workspace_dir = PathBuf::from(v);
         }
         if let Ok(v) = env::var("DBEAVERMCP_QUERY_DEFAULT_MAX_ROWS")
             && let Ok(n) = v.trim().parse::<usize>()
@@ -147,34 +145,24 @@ impl AppConfig {
         {
             cfg.ssh_connect_timeout_seconds = n;
         }
-        if let Ok(v) = env::var("DBEAVERMCP_MASKING_MODE")
+        if let Some(v) = env_non_empty("DBEAVERMCP_MASKING_MODE")
             && let Some(m) = MaskingMode::parse(&v)
         {
             cfg.masking.mode = m;
         }
-        if let Ok(v) = env::var("DBEAVERMCP_MASKING_EXTRA_COLUMNS")
-            && !v.trim().is_empty()
-        {
+        if let Some(v) = env_non_empty("DBEAVERMCP_MASKING_EXTRA_COLUMNS") {
             cfg.masking.extra_columns = parse_csv_lower_set(&v);
         }
-        if let Ok(v) = env::var("DBEAVERMCP_MASKING_ALLOW_COLUMNS")
-            && !v.trim().is_empty()
-        {
+        if let Some(v) = env_non_empty("DBEAVERMCP_MASKING_ALLOW_COLUMNS") {
             cfg.masking.allow_columns = parse_csv_lower_set(&v);
         }
-        if let Ok(v) = env::var("DBEAVERMCP_MASKING_EXTRA_REGEX")
-            && !v.trim().is_empty()
-        {
+        if let Some(v) = env_non_empty("DBEAVERMCP_MASKING_EXTRA_REGEX") {
             cfg.masking.extra_regexes = parse_regex_list(&v);
         }
-        if let Ok(v) = env::var("DBEAVERMCP_ALLOWED_CONNECTIONS")
-            && !v.trim().is_empty()
-        {
+        if let Some(v) = env_non_empty("DBEAVERMCP_ALLOWED_CONNECTIONS") {
             cfg.allowed_connections = Some(parse_csv_set(&v));
         }
-        if let Ok(v) = env::var("DBEAVERMCP_DENIED_CONNECTIONS")
-            && !v.trim().is_empty()
-        {
+        if let Some(v) = env_non_empty("DBEAVERMCP_DENIED_CONNECTIONS") {
             cfg.denied_connections = parse_csv_set(&v);
         }
         if let Ok(v) = env::var("DBEAVERMCP_JDBC_BRIDGE_ENABLED")
@@ -346,6 +334,16 @@ impl AppConfig {
         }
         true
     }
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    let val = env::var(key).ok()?;
+    let trimmed = val.trim();
+    // Ignore empty values and unexpanded MCPB `${user_config.*}` placeholders.
+    if trimmed.is_empty() || (trimmed.starts_with("${") && trimmed.ends_with('}')) {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 fn parse_csv_set(input: &str) -> HashSet<String> {
