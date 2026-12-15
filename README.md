@@ -8,6 +8,18 @@ Inspired by [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp
 
 ---
 
+## Install with an AI Agent
+
+Using **Antigravity**, **Claude Code**, **Codex**, or **Cursor**? Just send this prompt to your agent:
+
+```text
+Help me install https://github.com/yjgoo/dbeaver-mcp-rs
+```
+
+The agent will download the matching prebuilt binary from [Releases](https://github.com/yjgoo/dbeaver-mcp-rs/releases), verify `SHA256SUMS.txt`, and configure `dbeaver-mcp` in your MCP settings automatically. Prefer doing it manually? Jump to [Quick Start](#quick-start) or [Configuring AI Tools](#configuring-ai-tools).
+
+---
+
 ## Why `Rust & Security`?
 
 | Aspect | Traditional / Original Setup | `dbeaver-mcp-rs` (**Rust & Security**) |

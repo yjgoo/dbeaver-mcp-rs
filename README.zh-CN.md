@@ -8,6 +8,18 @@
 
 ---
 
+## 在 AI Agent 中一键安装
+
+如果你正在使用 **Claude Code**、**Codex**、**Antigravity** 或 **Cursor** 等 AI Agent，只需直接发送下面这句话：
+
+```text
+帮我安装 https://github.com/yjgoo/dbeaver-mcp-rs
+```
+
+Agent 会自动从 [Releases](https://github.com/yjgoo/dbeaver-mcp-rs/releases) 下载匹配当前系统的预编译二进制、校验 `SHA256SUMS.txt`，并将其写入对应客户端的 MCP 配置。如需手动安装，请参见 [快速开始](#快速开始) 与 [接入 AI 工具](#接入-ai-工具)。
+
+---
+
 ## 为什么是 `Rust & Security`？
 
 | 维度 | 传统方案 / 原版工具 | `dbeaver-mcp-rs` (**Rust & Security**) |
