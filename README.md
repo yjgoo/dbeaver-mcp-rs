@@ -1,6 +1,6 @@
 # dbeaver-mcp-rs
 
-**English** | [Español](README.es.md) | [简体中文](README.zh-CN.md)
+**English** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Русский](README.ru.md) | [简体中文](README.zh-CN.md)
 
 > **`rs` = Rust & Security** — A privacy-first, Rust-powered [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that lets AI tools run strictly **read-only SQL** against your local [DBeaver](https://dbeaver.io/) connections — **natively** for PostgreSQL, MySQL/MariaDB, Oracle, SQL Server, and SQLite, plus a **Generic JDBC Bridge** for ClickHouse, Snowflake, DuckDB, IBM DB2, Firebird, Trino, and other DBeaver-supported databases (including multi-hop SSH tunnels) — **without exposing connection URLs, credentials, or sensitive PII/secrets in query results to the LLM**.
 
@@ -359,6 +359,9 @@ dbeaver-mcp-rs/
 ├── Cargo.toml
 ├── README.md                 # English documentation
 ├── README.es.md              # Spanish documentation
+├── README.ja.md              # Japanese documentation
+├── README.ko.md              # Korean documentation
+├── README.ru.md              # Russian documentation
 ├── README.zh-CN.md           # Simplified Chinese documentation
 ├── jdbc-bridge/
 │   ├── JdbcBridge.java       # Zero-dependency Java 17+ JDBC micro-worker source

@@ -118,7 +118,7 @@ jobs:
           $pkgDir = "dbeaver-mcp-rs-$tag-${{ matrix.platform }}"
           New-Item -ItemType Directory -Force -Path $pkgDir, "dist" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$pkgDir/"
-          Copy-Item "README.md", "README.es.md", "README.zh-CN.md", "LICENSE" "$pkgDir/"
+          Copy-Item "README.md", "README.es.md", "README.ja.md", "README.ko.md", "README.ru.md", "README.zh-CN.md", "LICENSE" "$pkgDir/"
           Compress-Archive -Path $pkgDir -DestinationPath "dist/$pkgDir.zip" -Force
 
       - name: Package tar.gz (Linux / macOS)
@@ -131,7 +131,7 @@ jobs:
           mkdir -p "${PKG_DIR}" dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${PKG_DIR}/"
           chmod +x "${PKG_DIR}/${{ matrix.bin }}"
-          cp README.md README.es.md README.zh-CN.md LICENSE "${PKG_DIR}/"
+          cp README.md README.es.md README.ja.md README.ko.md README.ru.md README.zh-CN.md LICENSE "${PKG_DIR}/"
           tar -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
 
       - name: Upload packaged artifact

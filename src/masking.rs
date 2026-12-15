@@ -144,6 +144,20 @@ impl DataMasker {
                 "contraseña",
                 "clave",
                 "llave_privada",
+                "비밀번호",
+                "암호",
+                "비밀키",
+                "시크릿",
+                "토큰",
+                "пароль",
+                "секрет",
+                "токен",
+                "приватный_ключ",
+                "パスワード",
+                "暗証番号",
+                "秘密鍵",
+                "シークレット",
+                "トークン",
                 "密码",
                 "密钥",
                 "秘钥",
@@ -192,11 +206,26 @@ impl DataMasker {
                 "cédula",
                 "num_documento",
                 "numero_documento",
+                "주민등록번호",
+                "주민번호",
+                "여권",
+                "паспорт",
+                "снилс",
+                "snils",
+                "マイナンバー",
+                "my_number",
+                "mynumber",
+                "個人番号",
+                "パスポート",
+                "旅券",
                 "身份证",
                 "证件号",
                 "护照",
             ],
-        ) || matches!(norm.as_str(), "dni" | "nie" | "nif" | "rfc" | "rut" | "cuit") {
+        ) || matches!(
+            norm.as_str(),
+            "dni" | "nie" | "nif" | "rfc" | "rut" | "cuit" | "rrn" | "инн" | "inn"
+        ) {
             return Some(ColumnKind::IdCard);
         }
 
@@ -221,11 +250,23 @@ impl DataMasker {
                 "numero_tarjeta",
                 "cuenta_bancaria",
                 "clabe",
+                "계좌번호",
+                "계좌",
+                "카드번호",
+                "номер_карты",
+                "банковская_карта",
+                "расчетный_счет",
+                "расчётный_счёт",
+                "карта",
+                "口座番号",
+                "銀行口座",
+                "クレジットカード",
+                "カード番号",
                 "银行卡",
                 "卡号",
                 "银行账号",
             ],
-        ) || norm == "pan"
+        ) || matches!(norm.as_str(), "pan" | "счет" | "счёт")
         {
             return Some(ColumnKind::BankCard);
         }
@@ -246,6 +287,19 @@ impl DataMasker {
                 "movil",
                 "móvil",
                 "celular",
+                "전화번호",
+                "휴대폰",
+                "휴대전화",
+                "연락처",
+                "전화",
+                "телефон",
+                "мобильный",
+                "сотовый",
+                "電話番号",
+                "携帯電話",
+                "携帯番号",
+                "電話",
+                "携帯",
                 "手机",
                 "电话",
                 "联系方式",
@@ -256,8 +310,22 @@ impl DataMasker {
         }
 
         // 5. Email
-        if matches_any_token(&norm, &["email", "e_mail", "correo", "邮箱", "邮件地址"])
-            || norm == "mail"
+        if matches_any_token(
+            &norm,
+            &[
+                "email",
+                "e_mail",
+                "correo",
+                "이메일",
+                "메일",
+                "почта",
+                "эл_почта",
+                "メール",
+                "メールアドレス",
+                "邮箱",
+                "邮件地址",
+            ],
+        ) || norm == "mail"
         {
             return Some(ColumnKind::Email);
         }
@@ -283,13 +351,28 @@ impl DataMasker {
                 "nombre_real",
                 "titular",
                 "destinatario",
+                "성명",
+                "실명",
+                "수령인",
+                "예금주",
+                "фио",
+                "полное_имя",
+                "фамилия",
+                "получатель",
+                "владелец",
+                "氏名",
+                "本名",
+                "お名前",
+                "受取人",
+                "口座名義",
+                "名義人",
                 "姓名",
                 "真实姓名",
                 "收件人",
                 "持卡人",
                 "法人",
             ],
-        ) {
+        ) || norm == "이름" {
             return Some(ColumnKind::PersonalName);
         }
 
@@ -306,6 +389,13 @@ impl DataMasker {
                 "direccion",
                 "dirección",
                 "domicilio",
+                "주소",
+                "배송지",
+                "адрес",
+                "прописка",
+                "住所",
+                "所在地",
+                "配送先",
                 "住址",
                 "地址",
             ],
@@ -592,7 +682,7 @@ fn normalize_column_name(raw: &str) -> String {
         .trim_matches(|c| matches!(c, '"' | '`' | '\'' | '[' | ']'));
     let last_seg = trimmed.rsplit('.').next().unwrap_or(trimmed);
 
-    // Convert camelCase / kebab-case / spaces to lowercase snake_case while preserving Unicode (e.g. Chinese).
+    // Convert camelCase / kebab-case / spaces to lowercase snake_case while preserving Unicode scripts.
     let mut out = String::with_capacity(last_seg.len() + 4);
     let mut prev_was_lower_or_digit = false;
     for ch in last_seg.chars() {
@@ -601,15 +691,17 @@ fn normalize_column_name(raw: &str) -> String {
                 out.push('_');
             }
             prev_was_lower_or_digit = false;
-        } else if ch.is_ascii_uppercase() {
+        } else if ch.is_uppercase() {
             if prev_was_lower_or_digit && !out.ends_with('_') {
                 out.push('_');
             }
-            out.push(ch.to_ascii_lowercase());
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
             prev_was_lower_or_digit = false;
         } else {
             out.push(ch);
-            prev_was_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+            prev_was_lower_or_digit = ch.is_lowercase() || ch.is_ascii_digit();
         }
     }
     out
@@ -847,10 +939,11 @@ fn has_known_card_bin(digits: &[u8]) -> bool {
         + u16::from(digits[2]) * 10
         + u16::from(digits[3]);
 
-    // Visa (4), UnionPay (62), Mastercard (51-55, 2221-2720), Amex (34, 37), Discover (6011, 65), JCB (3528-3589)
+    // Visa (4), UnionPay (62), Mastercard (51-55, 2221-2720), MIR (2200-2204), Amex (34, 37), Discover (6011, 65), JCB (3528-3589)
     d1 == 4
         || d2 == 62
         || (51..=55).contains(&d2)
+        || (2200..=2204).contains(&d4)
         || (2221..=2720).contains(&d4)
         || d2 == 34
         || d2 == 37
@@ -1195,5 +1288,96 @@ mod tests {
         assert_eq!(rows[0][9], json!("ES91****************1332"));
         assert_eq!(rows[0][10], json!("C*** G***"));
         assert_eq!(rows[0][11], json!("Calle ****"));
+    }
+
+    #[test]
+    fn masks_korean_russian_and_japanese_localized_columns() {
+        let masker = DataMasker::new(MaskingConfig::default());
+        let cols: Vec<String> = vec![
+            // Korean
+            "비밀번호",
+            "휴대폰",
+            "이메일",
+            "주민등록번호",
+            "계좌번호",
+            "성명",
+            "주소",
+            // Russian (including uppercase Cyrillic!)
+            "Пароль",
+            "Телефон",
+            "Почта",
+            "Паспорт",
+            "Номер_карты",
+            "ФИО",
+            "Адрес",
+            // Japanese
+            "パスワード",
+            "電話番号",
+            "メールアドレス",
+            "マイナンバー",
+            "カード番号",
+            "氏名",
+            "住所",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let mut rows = vec![vec![
+            // Korean
+            json!("SecretKr!2026"),
+            json!("010-1234-5678"),
+            json!("minsu.kim@example.kr"),
+            json!("900101-1234567"),
+            json!("110-123-456789"),
+            json!("김민수"),
+            json!("서울특별시 강남구 테헤란로 123"),
+            // Russian
+            json!("SecretRu!2026"),
+            json!("+7 916 123-45-67"),
+            json!("ivan.petrov@example.ru"),
+            json!("4510 123456"),
+            json!("2202 2006 1234 5678"),
+            json!("Иван Петров"),
+            json!("ул. Тверская, д. 12, Москва"),
+            // Japanese
+            json!("SecretJp!2026"),
+            json!("090-1234-5678"),
+            json!("taro.yamada@example.jp"),
+            json!("1234-5678-9012"),
+            json!("3528-1111-2222-3333"),
+            json!("山田太郎"),
+            json!("東京都渋谷区道玄坂1-2-3"),
+        ]];
+
+        let count = masker.mask_rows(&cols, &mut rows);
+        assert_eq!(count, 21);
+
+        // Korean assertions
+        assert_eq!(rows[0][0], json!("[REDACTED]"));
+        assert_eq!(rows[0][1], json!("010****5678"));
+        assert_eq!(rows[0][2], json!("m***@example.kr"));
+        assert_eq!(rows[0][3], json!("9001******4567"));
+        assert_eq!(rows[0][4], json!("1101****6789"));
+        assert_eq!(rows[0][5], json!("김**"));
+        assert_eq!(rows[0][6], json!("서울특별시 ****"));
+
+        // Russian assertions
+        assert_eq!(rows[0][7], json!("[REDACTED]"));
+        assert_eq!(rows[0][8], json!("+791****4567"));
+        assert_eq!(rows[0][9], json!("i***@example.ru"));
+        assert_eq!(rows[0][10], json!("4510***3456"));
+        assert_eq!(rows[0][11], json!("2202********5678"));
+        assert_eq!(rows[0][12], json!("И*** П***"));
+        assert_eq!(rows[0][13], json!("ул. Тв****"));
+
+        // Japanese assertions
+        assert_eq!(rows[0][14], json!("[REDACTED]"));
+        assert_eq!(rows[0][15], json!("090****5678"));
+        assert_eq!(rows[0][16], json!("t***@example.jp"));
+        assert_eq!(rows[0][17], json!("1234******9012"));
+        assert_eq!(rows[0][18], json!("3528********3333"));
+        assert_eq!(rows[0][19], json!("山***"));
+        assert_eq!(rows[0][20], json!("東京都渋谷区****"));
     }
 }

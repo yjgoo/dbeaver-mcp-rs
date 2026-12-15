@@ -1,6 +1,6 @@
 # dbeaver-mcp-rs
 
-[English](README.md) | [Español](README.es.md) | **简体中文**
+[English](README.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Русский](README.ru.md) | **简体中文**
 
 > **`rs` = Rust & Security** — 一个面向隐私与安全优先设计的 Rust [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) Server，让 AI 工具复用你本地 [DBeaver](https://dbeaver.io/) 中已配置的连接执行严格**只读 SQL** —— **原生支持** PostgreSQL、MySQL/MariaDB、Oracle、SQL Server 与 SQLite，并通过**通用 JDBC Bridge** 扩展支持达梦（DM8）、人大金仓（KingbaseES）、OceanBase、TiDB、ClickHouse、StarRocks、DuckDB、DB2 等几乎全部 DBeaver 数据库（含多跳 SSH 隧道），同时**绝不向大模型暴露连接串、凭据，并对查询结果中的敏感数据自动脱敏**。
 
@@ -353,6 +353,9 @@ dbeaver-mcp-rs/
 ├── Cargo.toml
 ├── README.md                 # 英文文档
 ├── README.es.md              # 西班牙语文档
+├── README.ja.md              # 日语文档
+├── README.ko.md              # 韩语文档
+├── README.ru.md              # 俄语文档
 ├── README.zh-CN.md           # 简体中文文档
 ├── jdbc-bridge/
 │   ├── JdbcBridge.java       # 零外部依赖 Java 17+ 微型 JDBC Worker 源码
