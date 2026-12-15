@@ -99,12 +99,25 @@ No application-layer guard replaces proper database access control:
 
 ## Quick Start
 
-### Prerequisites
+### Option 1: Download Prebuilt Binary (Recommended)
+
+Download the archive for your platform from the [Releases](https://github.com/yjgoo/dbeaver-mcp-rs/releases) page:
+
+- Windows x64: `dbeaver-mcp-rs-<version>-windows-x64.zip`
+- Linux x64: `dbeaver-mcp-rs-<version>-linux-x64.tar.gz`
+- macOS Apple Silicon (ARM64): `dbeaver-mcp-rs-<version>-macos-arm64.tar.gz`
+- macOS Intel (x64): `dbeaver-mcp-rs-<version>-macos-x64.tar.gz`
+
+Every release includes `SHA256SUMS.txt` for integrity verification. Extract the archive and point your AI tool to `dbeaver-mcp-rs.exe` (Windows) or `dbeaver-mcp-rs` (Linux/macOS).
+
+### Option 2: Build from Source
+
+#### Prerequisites
 
 - Rust toolchain (`edition = 2024`, verified on Rust 1.93.0)
 - Local DBeaver installation with saved connections
 
-### Build & Test
+#### Build & Test
 
 ```powershell
 # Run all unit tests and privacy/stdio end-to-end tests (uses synthetic temp workspaces; never reads your real DBeaverData)
@@ -117,6 +130,17 @@ cargo build --release
 Output binary:
 - Windows: `target\release\dbeaver-mcp-rs.exe`
 - Linux / macOS: `target/release/dbeaver-mcp-rs`
+
+### Cutting a New Release (GitHub Actions)
+
+GitHub Actions automatically tests on Windows, Linux, and macOS, builds all 4 release archives, generates `SHA256SUMS.txt`, and publishes a GitHub Release whenever a semver tag (`v*`) is pushed:
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+You can also trigger the **Release** workflow manually from the repository's **Actions** tab (`workflow_dispatch`).
 
 ---
 
