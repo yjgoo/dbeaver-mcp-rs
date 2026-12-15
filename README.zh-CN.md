@@ -2,9 +2,9 @@
 
 [English](README.md) | [Español](README.es.md) | **简体中文**
 
-> **`rs` = Rust & Security** — 一个面向隐私与安全优先设计的纯 Rust [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) Server，让 AI 工具复用你本地 [DBeaver](https://dbeaver.io/) 中已配置的 PostgreSQL 和 MySQL 连接（含多跳 SSH 隧道）执行严格**只读 SQL**，同时**绝不向大模型暴露连接串、凭据，并对查询结果中的敏感数据自动脱敏**。
+> **`rs` = Rust & Security** — 一个面向隐私与安全优先设计的纯 Rust [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) Server，让 AI 工具复用你本地 [DBeaver](https://dbeaver.io/) 中已配置的 PostgreSQL、MySQL 和 Oracle 连接（含多跳 SSH 隧道）执行严格**只读 SQL**，同时**绝不向大模型暴露连接串、凭据，并对查询结果中的敏感数据自动脱敏**。
 
-灵感源自 [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp)，使用纯 Rust 从零重构：单个 ~15 MB 原生可执行文件、毫秒级冷启动、零 JVM/OpenSSL 依赖，从连接列表、报错脱敏到查询结果脱敏全链路保护数据隐私。
+灵感源自 [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp)，使用纯 Rust 从零重构：单个原生可执行文件、毫秒级冷启动、无需 JVM 与 Oracle Instant Client/OCI 依赖，从连接列表、报错脱敏到查询结果脱敏全链路保护数据隐私。
 
 ---
 
@@ -30,7 +30,7 @@ Agent 会自动从 [Releases](https://github.com/yjgoo/dbeaver-mcp-rs/releases) 
 | **凭据处理** | 仅解密密码文件 | 内存解密 `credentials-config.json`（AES-128-CBC），并兼容解析 JDBC URL 中内嵌的凭据；核心结构体自定义 `Debug` 全量 `[REDACTED]`，零凭据日志 |
 | **只读安全护栏** | 4 层只读保护 | 完整 **4 层只读保护**，额外拦截 MySQL `/*!...*/` 可执行注释、`INTO OUTFILE/DUMPFILE`、`:=` 会话变量赋值、`SHOW VARIABLES` 与 100+ 危险函数 |
 | **连接范围控制** | 暴露工作区全部连接 | 支持 `DBEAVERMCP_ALLOWED_CONNECTIONS` / `DBEAVERMCP_DENIED_CONNECTIONS` 白名单与黑名单精细管控 |
-| **运行时与体积** | ~90 MB（含捆绑 JRE），默认 256 MB 堆上限 | **~15 MB 单个原生二进制**，纯 Rust + `rustls` + `russh`，零外部运行时依赖 |
+| **运行时与体积** | ~90 MB（含捆绑 JRE），默认 256 MB 堆上限 | **单个原生二进制（~16 MB）**，纯 Rust（无需 JVM，无需 Oracle Instant Client / OCI） |
 
 ---
 
@@ -40,6 +40,7 @@ Agent 会自动从 [Releases](https://github.com/yjgoo/dbeaver-mcp-rs/releases) 
 |---|---|---|---|
 | **PostgreSQL** | 支持 | `rustls`（`sslmode=disable/allow/prefer/require/verify-ca/verify-full`） | 强制 `default_transaction_read_only=on`、`BEGIN TRANSACTION READ ONLY` 与 `SET LOCAL statement_timeout` |
 | **MySQL / MariaDB** | 支持 | `rustls`（`sslMode`、`useSSL`） | 强制 `SET SESSION TRANSACTION READ ONLY` 与 `START TRANSACTION READ ONLY`；对 `SHOW`/`DESCRIBE`/`EXPLAIN` 自动走文本协议，规避 MySQL `ER_UNSUPPORTED_PS (1295)` |
+| **Oracle** | 支持 | `rustls`（`TCPS` / `ssl=true`） | 纯 Rust TNS/TTC 瘦驱动（`oracle-rs`，**无需安装 Oracle Instant Client / OCI**）；支持 Service Name、SID 与 TNS 描述符；强制 `SET TRANSACTION READ ONLY`、有界 LOB 读取与 `ROLLBACK` |
 | **SSH 隧道连接** | 支持 | 纯 Rust `russh`（`ring`） | 支持密码、`keyboard-interactive`、私钥文件/内嵌密钥（OpenSSH/PEM/PKCS#8/PuTTY `.ppk`，含带口令解密）、SSH Agent（`SSH_AUTH_SOCK`、Windows OpenSSH Agent、Pageant）与多跳跳板机 |
 | **其他数据库** | 暂不支持 | — | 自动标记为 `UNSUPPORTED_DATABASE` |
 
@@ -84,9 +85,11 @@ Agent 会自动从 [Releases](https://github.com/yjgoo/dbeaver-mcp-rs/releases) 
    - 拦截方言危险函数（包含带 schema 限定名的调用如 `pg_catalog.pg_read_file`）：
      - **PostgreSQL**：100+ 危险函数，含 `pg_read_file`、`pg_terminate_backend`、`dblink*`、`lo_*`、`set_config`、`current_setting`、`pg_advisory_lock*`、`query_to_xml*`、`pg_sleep*`、`nextval`、`setval` 等。
      - **MySQL**：`load_file`、`get_lock`、`release_lock`、`release_all_locks`、`is_free_lock`、`is_used_lock`、`sleep`、`benchmark`、`sys_exec`、`sys_eval` 及复制/GTID 等待函数。
+     - **Oracle**：60+ 危险内置包与函数，含 `utl_http.*`、`utl_tcp.*`、`utl_smtp.*`、`utl_file.*`、`utl_inaddr.*`、`dbms_sql.*`、`dbms_xmlgen.*`、`dbms_xmlstore.*`、`dbms_lock.*`、`dbms_pipe.*`、`dbms_aq.*`、`dbms_ldap.*`、`dbms_java.*`、`dbms_cloud.*`、`apex_web_service.*`、`bfilename`、`httpuritype` 等。
 3. **数据库层只读事务**：
    - **PostgreSQL**：启动参数强制 `default_transaction_read_only=on`，每条语句执行 `BEGIN TRANSACTION READ ONLY` 与 `SET LOCAL statement_timeout`。
    - **MySQL**：会话级 `SET SESSION TRANSACTION READ ONLY`、每条语句 `START TRANSACTION READ ONLY` 与尽力而为的 `SET SESSION max_execution_time`。
+   - **Oracle**：每条语句强制执行 `SET TRANSACTION READ ONLY`（词法层支持 `q'[...]'` 替代引号，LOB 读取自动限流截断）。
 4. **强制回滚与资源上限**：
    - 每次调用独立建连，每条语句结束后无条件 `ROLLBACK`，调用结束立即关闭连接。
    - 严格执行整次调用超时（默认 30s）、行数上限（默认 200，上限 5000）与单单元格截断（默认 65,536 字符或 Base64 前原始字节）。
@@ -247,7 +250,7 @@ command = 'D:\projects\dbeaver-mcp-rs\target\release\dbeaver-mcp-rs.exe'
 | `connectionName` | 传给 `execute_read_only_query` 的唯一连接名称 |
 | `project` | 所属 DBeaver 项目名 |
 | `name` | DBeaver 中的连接显示名称 |
-| `dbType` | `postgresql`、`mysql` 或 `unsupported` |
+| `dbType` | `postgresql`、`mysql`、`oracle` 或 `unsupported` |
 | `available` | 当前是否可查询 |
 | `unavailableReason` | 仅不可用时出现：`CREDENTIALS_NOT_SAVED`、`UNSUPPORTED_DATABASE`、`SSH_CREDENTIALS_NOT_SAVED`、`SSH_KEY_NOT_FOUND`、`SSH_AGENT_NOT_FOUND` 或 `INVALID_CONFIGURATION` |
 
@@ -337,6 +340,7 @@ dbeaver-mcp-rs/
 │   ├── db/
 │   │   ├── postgres.rs       # PostgreSQL 纯 Rust 只读执行器与类型解码
 │   │   ├── mysql.rs          # MySQL 纯 Rust 只读执行器（含文本协议自适应）
+│   │   ├── oracle.rs         # Oracle 纯 Rust 只读执行器（Service Name / SID / TNS、有界 LOB）
 │   │   └── value.rs          # 字符/字节截断与高精度 Decimal 序列化
 │   ├── ssh/
 │   │   └── mod.rs            # 纯 Rust 单跳/多跳 SSH 隧道（127.0.0.1:0 本地转发）

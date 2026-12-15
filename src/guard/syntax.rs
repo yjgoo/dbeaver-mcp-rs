@@ -4,7 +4,7 @@ use std::ops::ControlFlow;
 use sqlparser::ast::{
     Expr, Query, Select, SetExpr, Statement, Visit, Visitor,
 };
-use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
+use sqlparser::dialect::{Dialect, GenericDialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
 
 use crate::dbeaver::workspace::DbType;
@@ -24,6 +24,7 @@ pub fn check_syntax(cleaned_sql: &str, db_type: DbType) -> Result<(), GuardRejec
     let dialect: Box<dyn Dialect> = match db_type {
         DbType::Postgresql => Box::new(PostgreSqlDialect {}),
         DbType::Mysql => Box::new(MySqlDialect {}),
+        DbType::Oracle => Box::new(GenericDialect {}),
         DbType::Unsupported => {
             return Err(reject("unsupported database dialect"));
         }
@@ -162,12 +163,34 @@ impl ReadOnlyInspector {
         }
     }
 
-    fn check_function_name(&mut self, raw_segments: &[String]) {
-        if let Some(last) = raw_segments.last() {
-            let normalized = last.trim_matches(|c| c == '"' || c == '`' || c == '\'').to_ascii_lowercase();
-            if self.forbidden.contains(normalized.as_str()) {
-                self.violations
-                    .push(format!("function '{normalized}' is not allowed"));
+    fn check_function_name(&mut self, raw_segments: &[String], only_package_members: bool) {
+        let called: Vec<String> = raw_segments
+            .iter()
+            .map(|s| {
+                s.trim_matches(|c| c == '"' || c == '`' || c == '\'')
+                    .to_ascii_lowercase()
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if called.is_empty() {
+            return;
+        }
+        for &entry in self.forbidden {
+            let forbidden_segs: Vec<&str> = entry.split('.').collect();
+            if only_package_members && forbidden_segs.len() < 2 {
+                continue;
+            }
+            if called.len() >= forbidden_segs.len() {
+                let tail = &called[called.len() - forbidden_segs.len()..];
+                if tail
+                    .iter()
+                    .zip(forbidden_segs.iter())
+                    .all(|(a, b)| a == b)
+                {
+                    self.violations
+                        .push(format!("function '{}' is not allowed", called.join(".")));
+                    return;
+                }
             }
         }
     }
@@ -219,7 +242,7 @@ impl Visitor for ReadOnlyInspector {
                     .iter()
                     .map(|part| part.to_string())
                     .collect();
-                self.check_function_name(&segments);
+                self.check_function_name(&segments, false);
             }
             Expr::BinaryOp { op, .. } if op.to_string() == ":=" => {
                 self.violations
@@ -234,6 +257,8 @@ impl Visitor for ReadOnlyInspector {
                                 .push("sequence pseudo-column NEXTVAL is not allowed".to_string());
                         }
                     }
+                    let segments: Vec<String> = idents.iter().map(|i| i.value.clone()).collect();
+                    self.check_function_name(&segments, true);
                 }
             }
             _ => {}

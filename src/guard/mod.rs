@@ -22,9 +22,9 @@ pub struct GuardRejection {
 /// Run both Layer 1 (Lexical) and Layer 2 (AST Syntax) read-only guards.
 /// Returns the sanitized single-statement SQL (without trailing semicolon) on success.
 pub fn validate_read_only_sql(sql: &str, db_type: DbType) -> Result<String, GuardRejection> {
-    let cleaned = lexical::check_and_strip_trailing_semicolon(sql, db_type)?;
-    syntax::check_syntax(&cleaned, db_type)?;
-    Ok(cleaned)
+    let lex = lexical::check_and_strip_trailing_semicolon(sql, db_type)?;
+    syntax::check_syntax(&lex.parse_sql, db_type)?;
+    Ok(lex.cleaned_sql)
 }
 
 #[cfg(test)]
@@ -65,6 +65,19 @@ mod tests {
             assert!(
                 validate_read_only_sql(sql, DbType::Mysql).is_ok(),
                 "MySQL should allow: {sql}"
+            );
+        }
+
+        let oracle_ok = [
+            "SELECT 1 FROM DUAL",
+            "SELECT id, name FROM employees WHERE rownum <= 10;",
+            "WITH top_emp AS (SELECT id, name FROM employees) SELECT * FROM top_emp FETCH FIRST 5 ROWS ONLY",
+            "SELECT q'[hello; DROP TABLE x]' AS txt FROM DUAL",
+        ];
+        for sql in oracle_ok {
+            assert!(
+                validate_read_only_sql(sql, DbType::Oracle).is_ok(),
+                "Oracle should allow: {sql}"
             );
         }
     }
@@ -123,6 +136,24 @@ mod tests {
         for (sql, expected_layer) in mysql_bad {
             let err = validate_read_only_sql(sql, DbType::Mysql)
                 .expect_err(&format!("MySQL should reject: {sql}"));
+            assert_eq!(err.layer, expected_layer, "wrong layer for '{sql}': {err:?}");
+        }
+
+        let oracle_bad = [
+            ("DELETE FROM employees", GuardLayer::Lexical),
+            ("BEGIN NULL; END;", GuardLayer::Lexical),
+            ("SELECT q'[unterminated FROM DUAL", GuardLayer::Lexical),
+            ("SELECT * FROM employees FOR UPDATE", GuardLayer::Syntax),
+            ("SELECT my_seq.NEXTVAL FROM DUAL", GuardLayer::Syntax),
+            ("SELECT utl_http.request('http://evil.local') FROM DUAL", GuardLayer::Syntax),
+            ("SELECT sys.utl_http.request('http://evil.local') FROM DUAL", GuardLayer::Syntax),
+            ("SELECT dbms_xmlgen.getxml('SELECT 1 FROM DUAL') FROM DUAL", GuardLayer::Syntax),
+            ("SELECT bfilename('DIR', 'secret.txt') FROM DUAL", GuardLayer::Syntax),
+            ("SELECT dbms_lock.sleep(30) FROM DUAL", GuardLayer::Syntax),
+        ];
+        for (sql, expected_layer) in oracle_bad {
+            let err = validate_read_only_sql(sql, DbType::Oracle)
+                .expect_err(&format!("Oracle should reject: {sql}"));
             assert_eq!(err.layer, expected_layer, "wrong layer for '{sql}': {err:?}");
         }
     }

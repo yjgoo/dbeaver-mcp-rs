@@ -1,4 +1,5 @@
 pub mod mysql;
+pub mod oracle;
 pub mod postgres;
 pub mod value;
 
@@ -173,6 +174,10 @@ pub async fn execute_read_only_batch(
         }
         DbType::Mysql => {
             mysql::execute_batch(&effective_target, &conn.redactor, &validated, limits, deadline)
+                .await
+        }
+        DbType::Oracle => {
+            oracle::execute_batch(&effective_target, &conn.redactor, &validated, limits, deadline)
                 .await
         }
         DbType::Unsupported => {

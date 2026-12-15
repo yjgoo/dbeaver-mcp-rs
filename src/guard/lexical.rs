@@ -11,6 +11,13 @@ const ALLOWED_FIRST_KEYWORDS: &[&str] = &[
     "DESC",
 ];
 
+pub struct LexicalResult {
+    /// Original single-statement SQL (with at most one trailing `;` stripped) to execute on the DB.
+    pub cleaned_sql: String,
+    /// Canonical SQL for AST parsing (with Oracle `q'[...]'` literals normalized to standard `'...'`).
+    pub parse_sql: String,
+}
+
 /// Layer 1: Lexical guard.
 ///
 /// Enforces:
@@ -22,7 +29,7 @@ const ALLOWED_FIRST_KEYWORDS: &[&str] = &[
 pub fn check_and_strip_trailing_semicolon(
     sql: &str,
     db_type: DbType,
-) -> Result<String, GuardRejection> {
+) -> Result<LexicalResult, GuardRejection> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -30,12 +37,14 @@ pub fn check_and_strip_trailing_semicolon(
     let mut first_keyword: Option<String> = None;
     let mut code_seen = false;
     let mut semicolon_pos: Option<usize> = None;
+    let mut parse_sql = String::with_capacity(sql.len());
 
     while i < len {
         let b = bytes[i];
 
         // Whitespace
         if b.is_ascii_whitespace() {
+            parse_sql.push(b as char);
             i += 1;
             continue;
         }
@@ -46,6 +55,7 @@ pub fn check_and_strip_trailing_semicolon(
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
+            parse_sql.push(' ');
             continue;
         }
 
@@ -55,6 +65,7 @@ pub fn check_and_strip_trailing_semicolon(
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
+            parse_sql.push(' ');
             continue;
         }
 
@@ -83,6 +94,7 @@ pub fn check_and_strip_trailing_semicolon(
             if !closed {
                 return Err(reject("statement contains an unterminated block comment"));
             }
+            parse_sql.push(' ');
             continue;
         }
 
@@ -105,6 +117,44 @@ pub fn check_and_strip_trailing_semicolon(
             continue;
         }
 
+        // Oracle alternative quoting syntax: `q'[...]'`, `q'<...>'`, `q'{...}'`, `q'(...)'`, `q'!...!'`
+        if db_type == DbType::Oracle
+            && matches!(b, b'q' | b'Q')
+            && i + 2 < len
+            && bytes[i + 1] == b'\''
+            && (i == 0 || !is_word_byte(bytes[i - 1]))
+        {
+            code_seen = true;
+            let closer = match bytes[i + 2] {
+                b'[' => b']',
+                b'<' => b'>',
+                b'{' => b'}',
+                b'(' => b')',
+                other => other,
+            };
+            let close_seq = [closer, b'\''];
+            let body_start = i + 3;
+            let mut found = None;
+            let mut j = body_start;
+            while j + 1 < len {
+                if bytes[j] == close_seq[0] && bytes[j + 1] == close_seq[1] {
+                    found = Some((j, j + 2));
+                    break;
+                }
+                j += 1;
+            }
+            let (body_end, next_i) = found.ok_or_else(|| {
+                reject("statement contains an unterminated Oracle q-quoted string literal")
+            })?;
+            // Normalize into standard single-quoted string for AST parser
+            let body = &sql[body_start..body_end];
+            parse_sql.push('\'');
+            parse_sql.push_str(&body.replace('\'', "''"));
+            parse_sql.push('\'');
+            i = next_i;
+            continue;
+        }
+
         // Single-quoted string literal `'...'`
         if b == b'\'' {
             let allow_backslash = db_type == DbType::Mysql
@@ -112,16 +162,20 @@ pub fn check_and_strip_trailing_semicolon(
                     && matches!(bytes[i - 1], b'e' | b'E')
                     && (i < 2 || !is_word_byte(bytes[i - 2])));
             code_seen = true;
+            let start = i;
             i = skip_quoted(bytes, i, b'\'', allow_backslash)
                 .ok_or_else(|| reject("statement contains an unterminated string literal"))?;
+            parse_sql.push_str(&sql[start..i]);
             continue;
         }
 
         // Quoted identifiers: `"..."` or `` `...` ``
         if b == b'"' || b == b'`' {
             code_seen = true;
+            let start = i;
             i = skip_quoted(bytes, i, b, false)
                 .ok_or_else(|| reject("statement contains an unterminated quoted identifier"))?;
+            parse_sql.push_str(&sql[start..i]);
             continue;
         }
 
@@ -134,18 +188,21 @@ pub fn check_and_strip_trailing_semicolon(
                     ));
                 }
                 code_seen = true;
+                let start = i;
                 let tag = &sql[i..i + tag_len];
                 let after_open = i + tag_len;
                 let rel_close = sql[after_open..].find(tag).ok_or_else(|| {
                     reject("statement contains an unterminated dollar-quoted string")
                 })?;
                 i = after_open + rel_close + tag_len;
+                parse_sql.push_str(&sql[start..i]);
                 continue;
             }
         }
 
         // Allow leading opening parentheses before first keyword (e.g. `(SELECT 1) UNION (SELECT 2)`)
         if !code_seen && b == b'(' {
+            parse_sql.push('(');
             i += 1;
             continue;
         }
@@ -161,12 +218,15 @@ pub fn check_and_strip_trailing_semicolon(
                 first_keyword = Some(kw);
                 code_seen = true;
             }
+            parse_sql.push_str(&sql[start..i]);
             continue;
         }
 
-        // Any other code symbol / digit
+        // Any other code symbol / digit (preserve UTF-8 multibyte chars intact)
         code_seen = true;
-        i += 1;
+        let ch = sql[i..].chars().next().unwrap();
+        parse_sql.push(ch);
+        i += ch.len_utf8();
     }
 
     if !code_seen {
@@ -188,7 +248,10 @@ pub fn check_and_strip_trailing_semicolon(
         None => sql.trim().to_string(),
     };
 
-    Ok(cleaned)
+    Ok(LexicalResult {
+        cleaned_sql: cleaned,
+        parse_sql: parse_sql.trim().to_string(),
+    })
 }
 
 fn is_word_byte(b: u8) -> bool {

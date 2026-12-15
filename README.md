@@ -2,9 +2,9 @@
 
 **English** | [Español](README.es.md) | [简体中文](README.zh-CN.md)
 
-> **`rs` = Rust & Security** — A privacy-first, pure-Rust [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that lets AI tools run strictly **read-only SQL** against your local [DBeaver](https://dbeaver.io/) PostgreSQL and MySQL connections (including multi-hop SSH tunnels) **without exposing connection URLs, credentials, or sensitive PII/secrets in query results to the LLM**.
+> **`rs` = Rust & Security** — A privacy-first, pure-Rust [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that lets AI tools run strictly **read-only SQL** against your local [DBeaver](https://dbeaver.io/) PostgreSQL, MySQL, and Oracle connections (including multi-hop SSH tunnels) **without exposing connection URLs, credentials, or sensitive PII/secrets in query results to the LLM**.
 
-Inspired by [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp), rebuilt from scratch in Rust: a single ~15 MB native executable with instant cold start, zero JVM or OpenSSL dependencies, and privacy enforced across connection listings, error redaction, and query-result masking.
+Inspired by [FelipeFlohr/dbeaver-mcp](https://github.com/FelipeFlohr/dbeaver-mcp), rebuilt from scratch in Rust: a single standalone native executable with instant cold start, zero JVM/OCI/Instant Client dependencies, and privacy enforced across connection listings, error redaction, and query-result masking.
 
 ---
 
@@ -30,7 +30,7 @@ The agent will download the matching prebuilt binary from [Releases](https://git
 | **Credential Handling** | Decrypts saved credentials file | Decrypts `credentials-config.json` (AES-128-CBC) strictly in memory and resolves URL-embedded credentials seamlessly; custom `Debug` impls redact all sensitive fields (`[REDACTED]`) with zero credential logging |
 | **Read-Only Guardrails** | 4-layer read-only protection | Full **4-layer read-only protection** plus blocking MySQL `/*!...*/` executable comments, `INTO OUTFILE/DUMPFILE`, `:=` session variable assignment, `SHOW VARIABLES`, and 100+ dangerous functions |
 | **Access Scoping** | Exposes every connection in the workspace | Optional `DBEAVERMCP_ALLOWED_CONNECTIONS` / `DBEAVERMCP_DENIED_CONNECTIONS` allowlist and denylist filtering |
-| **Runtime Footprint** | ~90 MB bundle (with JRE), 256 MB default heap cap | **~15 MB standalone native binary**, pure Rust + `rustls` + `russh`, zero external runtime dependencies |
+| **Runtime Footprint** | ~90 MB bundle (with JRE), 256 MB default heap cap | **Single standalone native binary (~16 MB)**, pure Rust (no JVM, no Oracle Instant Client / OCI required) |
 
 ---
 
@@ -40,6 +40,7 @@ The agent will download the matching prebuilt binary from [Releases](https://git
 |---|---|---|---|
 | **PostgreSQL** | Supported | `rustls` (`sslmode=disable/allow/prefer/require/verify-ca/verify-full`) | Enforces `default_transaction_read_only=on`, `BEGIN TRANSACTION READ ONLY`, and `SET LOCAL statement_timeout` |
 | **MySQL / MariaDB** | Supported | `rustls` (`sslMode`, `useSSL`) | Enforces `SET SESSION TRANSACTION READ ONLY` and `START TRANSACTION READ ONLY`; automatically uses text protocol for `SHOW`/`DESCRIBE`/`EXPLAIN` (avoiding MySQL `ER_UNSUPPORTED_PS 1295`) |
+| **Oracle** | Supported | `rustls` (`TCPS` / `ssl=true`) | Pure-Rust TNS/TTC thin driver (`oracle-rs`, **no Oracle Instant Client / OCI needed**); supports Service Name, SID, and TNS descriptors; enforces `SET TRANSACTION READ ONLY`, bounded LOB reads, and `ROLLBACK` |
 | **SSH Tunnel Connections** | Supported | Pure-Rust `russh` (`ring`) | Password, keyboard-interactive, private key (OpenSSH/PEM/PKCS#8/PuTTY `.ppk`, with or without passphrase), SSH agent (`SSH_AUTH_SOCK`, Windows OpenSSH Agent, Pageant), and multi-hop jump servers |
 | **Other Databases** | Not yet supported | — | Reported as `UNSUPPORTED_DATABASE` |
 
@@ -84,9 +85,11 @@ Every statement passes four independent layers before returning rows:
    - Blocks dialect-specific dangerous functions (including schema-qualified calls like `pg_catalog.pg_read_file`):
      - **PostgreSQL**: 100+ functions including `pg_read_file`, `pg_terminate_backend`, `dblink*`, `lo_*`, `set_config`, `current_setting`, `pg_advisory_lock*`, `query_to_xml*`, `pg_sleep*`, `nextval`, and `setval`.
      - **MySQL**: `load_file`, `get_lock`, `release_lock`, `release_all_locks`, `is_free_lock`, `is_used_lock`, `sleep`, `benchmark`, `sys_exec`, `sys_eval`, and GTID/replication wait functions.
+     - **Oracle**: 60+ dangerous packages and functions including `utl_http.*`, `utl_tcp.*`, `utl_smtp.*`, `utl_file.*`, `utl_inaddr.*`, `dbms_sql.*`, `dbms_xmlgen.*`, `dbms_xmlstore.*`, `dbms_lock.*`, `dbms_pipe.*`, `dbms_aq.*`, `dbms_ldap.*`, `dbms_java.*`, `dbms_cloud.*`, `apex_web_service.*`, `bfilename`, and `httpuritype`.
 3. **Database-Level Read-Only Enforcement**:
    - **PostgreSQL**: Startup option `default_transaction_read_only=on`, per-statement `BEGIN TRANSACTION READ ONLY`, and `SET LOCAL statement_timeout`.
    - **MySQL**: Session-level `SET SESSION TRANSACTION READ ONLY`, per-statement `START TRANSACTION READ ONLY`, and best-effort `SET SESSION max_execution_time`.
+   - **Oracle**: Per-statement `SET TRANSACTION READ ONLY` (plus `q'[...]'` alternative quote support in the lexical guard and bounded LOB reads).
 4. **Mandatory Rollback & Resource Bounds**:
    - Every tool call opens a fresh connection, rolls back unconditionally after every statement, and closes the connection before returning.
    - Enforces whole-call timeout (default 30s), row limit (default 200, ceiling 5000), and per-cell truncation (default 65,536 chars or raw bytes before Base64 encoding).
@@ -253,7 +256,7 @@ Takes no arguments. Reads the DBeaver workspace dynamically on each call (no ser
 | `connectionName` | Unique identifier to pass to `execute_read_only_query` |
 | `project` | DBeaver project name |
 | `name` | Connection display name in DBeaver |
-| `dbType` | `postgresql`, `mysql`, or `unsupported` |
+| `dbType` | `postgresql`, `mysql`, `oracle`, or `unsupported` |
 | `available` | Whether the connection can be queried |
 | `unavailableReason` | Present only when unavailable: `CREDENTIALS_NOT_SAVED`, `UNSUPPORTED_DATABASE`, `SSH_CREDENTIALS_NOT_SAVED`, `SSH_KEY_NOT_FOUND`, `SSH_AGENT_NOT_FOUND`, or `INVALID_CONFIGURATION` |
 
@@ -343,6 +346,7 @@ dbeaver-mcp-rs/
 │   ├── db/
 │   │   ├── postgres.rs       # Pure-Rust PostgreSQL read-only executor & value decoder
 │   │   ├── mysql.rs          # Pure-Rust MySQL read-only executor (with text-protocol fallback)
+│   │   ├── oracle.rs         # Pure-Rust Oracle read-only executor (Service Name / SID / TNS, bounded LOBs)
 │   │   └── value.rs          # Char/byte truncation & exact Decimal JSON formatting
 │   ├── ssh/
 │   │   └── mod.rs            # Pure-Rust single/multi-hop SSH tunnel (`127.0.0.1:0` forwarder)

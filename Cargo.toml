@@ -1,6 +1,6 @@
 [package]
 name = "dbeaver-mcp-rs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Privacy-first Rust MCP server for running read-only SQL via local DBeaver connections without exposing URLs or credentials"
 license = "MIT"
@@ -34,7 +34,7 @@ percent-encoding = "2"
 # SQL AST guardrails
 sqlparser = { version = "0.55", features = ["visitor"] }
 
-# Pure-Rust async DB drivers (PostgreSQL + MySQL) with rustls (no OpenSSL dependency)
+# Pure-Rust async DB drivers (PostgreSQL + MySQL + Oracle) with rustls (no OpenSSL/OCI dependency)
 sqlx = { version = "0.8", default-features = false, features = [
     "runtime-tokio",
     "tls-rustls-ring-webpki",
@@ -46,6 +46,7 @@ sqlx = { version = "0.8", default-features = false, features = [
     "json",
     "macros"
 ] }
+oracle-rs = "0.1.7"
 
 # Redaction regex & error handling
 regex = "1"

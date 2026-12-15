@@ -7,6 +7,7 @@ pub fn forbidden_functions(db_type: DbType) -> &'static HashSet<&'static str> {
     match db_type {
         DbType::Postgresql => postgres_forbidden_functions(),
         DbType::Mysql => mysql_forbidden_functions(),
+        DbType::Oracle => oracle_forbidden_functions(),
         DbType::Unsupported => empty_set(),
     }
 }
@@ -204,6 +205,102 @@ fn mysql_forbidden_functions() -> &'static HashSet<&'static str> {
             "source_pos_wait",
             "wait_for_executed_gtid_set",
             "wait_until_sql_thread_after_gtids",
+        ]
+        .into_iter()
+        .collect()
+    })
+}
+
+/// Oracle forbidden functions and package members (matching dbpeek's OracleDialect + sleep/sequence guards).
+fn oracle_forbidden_functions() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| {
+        [
+            // Network & outbound HTTP/TCP/SMTP/LDAP/Cloud
+            "utl_http.request",
+            "utl_http.request_pieces",
+            "utl_http.begin_request",
+            "utl_http.get_response",
+            "utl_inaddr.get_host_address",
+            "utl_inaddr.get_host_name",
+            "utl_tcp.open_connection",
+            "utl_tcp.write_line",
+            "utl_tcp.write_text",
+            "utl_tcp.write_raw",
+            "utl_tcp.read_line",
+            "utl_tcp.read_text",
+            "utl_tcp.read_raw",
+            "utl_tcp.get_line",
+            "utl_tcp.get_text",
+            "utl_tcp.get_raw",
+            "utl_smtp.open_connection",
+            "utl_smtp.mail",
+            "utl_smtp.rcpt",
+            "utl_smtp.data",
+            "utl_smtp.open_data",
+            "utl_smtp.close_data",
+            "utl_smtp.command",
+            "utl_smtp.command_replies",
+            "dbms_ldap.init",
+            "dbms_ldap.simple_bind_s",
+            "dbms_ldap.bind_s",
+            "dbms_ldap.search_s",
+            "dbms_ldap.search_st",
+            "dbms_cloud.send_request",
+            "dbms_cloud.get_object",
+            "apex_web_service.make_rest_request",
+            "apex_web_service.make_rest_request_b",
+            "apex_web_service.make_request",
+            // Filesystem / URI / XDB / BFILE
+            "utl_file.fopen",
+            "utl_file.fopen_nchar",
+            "httpuritype",
+            "xdburitype",
+            "dburitype",
+            "urifactory.geturi",
+            "httpuritype.createuri",
+            "xdburitype.createuri",
+            "dburitype.createuri",
+            "dbms_xslprocessor.read2clob",
+            "bfilename",
+            "dbms_xdb.createresource",
+            "dbms_xdb.createfolder",
+            "dbms_xdb_repos.createresource",
+            "dbms_xdb_repos.createfolder",
+            // Dynamic SQL / XML / Java / Export / Text side effects
+            "dbms_xmlgen.getxml",
+            "dbms_xmlgen.getxmltype",
+            "dbms_xmlgen.newcontext",
+            "dbms_xmlquery.getxml",
+            "dbms_xmlquery.newcontext",
+            "dbms_xmlstore.newcontext",
+            "dbms_xmlstore.insertxml",
+            "dbms_xmlstore.updatexml",
+            "dbms_xmlstore.deletexml",
+            "dbms_sql.open_cursor",
+            "dbms_sql.execute",
+            "dbms_sql.execute_and_fetch",
+            "dbms_sql.fetch_rows",
+            "dbms_java.runjava",
+            "dbms_java.runjava_in_current_session",
+            "dbms_java_test.funcall",
+            "dbms_export_extension.get_domain_index_tables",
+            "dbms_export_extension.get_v2_domain_index_tables",
+            "dbms_export_extension.get_domain_index_metadata",
+            "drithsx.sn",
+            // Locks, pipes, queues & sleep
+            "dbms_lock.request",
+            "dbms_lock.convert",
+            "dbms_lock.release",
+            "dbms_lock.sleep",
+            "dbms_session.sleep",
+            "user_lock.sleep",
+            "dbms_pipe.create_pipe",
+            "dbms_pipe.remove_pipe",
+            "dbms_pipe.send_message",
+            "dbms_pipe.receive_message",
+            "dbms_aq.enqueue_array",
+            "dbms_aq.dequeue_array",
         ]
         .into_iter()
         .collect()

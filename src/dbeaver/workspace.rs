@@ -29,6 +29,7 @@ const DBEAVER_DEFAULT_JUMP_COUNT: usize = 5;
 pub enum DbType {
     Postgresql,
     Mysql,
+    Oracle,
     Unsupported,
 }
 
@@ -149,6 +150,8 @@ struct RawConfiguration {
     database: Option<String>,
     #[serde(default)]
     properties: HashMap<String, Value>,
+    #[serde(default, rename = "provider-properties")]
+    provider_properties: HashMap<String, Value>,
     #[serde(default)]
     handlers: HashMap<String, Value>,
 }
@@ -165,6 +168,7 @@ struct RawCatalogEntry {
     port: Option<String>,
     database: Option<String>,
     properties: HashMap<String, String>,
+    provider_properties: HashMap<String, String>,
     credentials: Option<Credentials>,
     ssh: Option<SshSettings>,
 }
@@ -304,6 +308,11 @@ fn read_workspace_entries(workspace_dir: &Path) -> Vec<RawCatalogEntry> {
                     .iter()
                     .filter_map(|(k, v)| Some((k.clone(), json_value_to_string(v)?)))
                     .collect();
+                let provider_properties: HashMap<String, String> = cfg
+                    .provider_properties
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.clone(), json_value_to_string(v)?)))
+                    .collect();
 
                 let conn_secrets = secrets.get(&id);
                 let credentials = if conn.save_password {
@@ -333,6 +342,7 @@ fn read_workspace_entries(workspace_dir: &Path) -> Vec<RawCatalogEntry> {
                     port,
                     database: cfg.database,
                     properties,
+                    provider_properties,
                     credentials,
                     ssh,
                 });
@@ -647,6 +657,13 @@ fn classify_db_type(entry: &RawCatalogEntry) -> DbType {
         return DbType::Mysql;
     }
 
+    if provider == "oracle"
+        || driver.starts_with("oracle")
+        || url.starts_with("jdbc:oracle:")
+    {
+        return DbType::Oracle;
+    }
+
     DbType::Unsupported
 }
 
@@ -772,6 +789,7 @@ fn resolve_entry(
     let target_kind = match db_type {
         DbType::Postgresql => TargetKind::Postgresql,
         DbType::Mysql => TargetKind::Mysql,
+        DbType::Oracle => TargetKind::Oracle,
         DbType::Unsupported => {
             return ResolvedConnection {
                 display_name,
@@ -794,6 +812,7 @@ fn resolve_entry(
         port: entry.port.as_deref(),
         database: entry.database.as_deref(),
         properties: &entry.properties,
+        provider_properties: &entry.provider_properties,
         credentials: entry.credentials.as_ref(),
     }) {
         Ok(t) => t,
@@ -939,6 +958,15 @@ mod tests {
                     "configuration": {
                         "url": "jdbc:oracle:thin:@ora.secret:1521:ORCL"
                     }
+                },
+                "fb-1": {
+                    "provider": "firebird",
+                    "driver": "jaybird",
+                    "name": "legacy-fb",
+                    "save-password": true,
+                    "configuration": {
+                        "url": "jdbc:firebirdsql://fb.secret:3050/db.fdb"
+                    }
                 }
             }
         }"#;
@@ -1013,7 +1041,7 @@ mod tests {
         cfg.workspace_dir = ws.path().to_path_buf();
 
         let conns = load_connections(&cfg);
-        assert_eq!(conns.len(), 6);
+        assert_eq!(conns.len(), 7);
 
         let listings: Vec<ConnectionListing> = conns
             .iter()
@@ -1036,6 +1064,7 @@ mod tests {
             "BASTION_SSH_PASSWORD",
             "HOP0_SSH_PASSWORD",
             "ora.secret",
+            "fb.secret",
             "billing-pg.secret",
             "url",
             "password",
@@ -1060,6 +1089,24 @@ mod tests {
         assert_eq!(
             ssh_nosave.unavailable_reason,
             Some(UnavailableReason::SshCredentialsNotSaved)
+        );
+
+        let ora = listings
+            .iter()
+            .find(|c| c.connection_name == "legacy-ora")
+            .unwrap();
+        assert_eq!(ora.db_type, DbType::Oracle);
+        assert!(ora.available);
+
+        let fb = listings
+            .iter()
+            .find(|c| c.connection_name == "legacy-fb")
+            .unwrap();
+        assert_eq!(fb.db_type, DbType::Unsupported);
+        assert!(!fb.available);
+        assert_eq!(
+            fb.unavailable_reason,
+            Some(UnavailableReason::UnsupportedDatabase)
         );
 
         let ssh_resolved = resolve_connection_by_name("bastion-ready", &conns).unwrap();
