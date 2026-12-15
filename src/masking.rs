@@ -140,6 +140,10 @@ impl DataMasker {
                 "cvv",
                 "cvc",
                 "pin_code",
+                "contrasena",
+                "contraseña",
+                "clave",
+                "llave_privada",
                 "密码",
                 "密钥",
                 "秘钥",
@@ -181,12 +185,18 @@ impl DataMasker {
                 "ssn",
                 "social_security",
                 "passport",
+                "pasaporte",
                 "driver_license",
+                "curp",
+                "cedula",
+                "cédula",
+                "num_documento",
+                "numero_documento",
                 "身份证",
                 "证件号",
                 "护照",
             ],
-        ) {
+        ) || matches!(norm.as_str(), "dni" | "nie" | "nif" | "rfc" | "rut" | "cuit") {
             return Some(ColumnKind::IdCard);
         }
 
@@ -206,6 +216,11 @@ impl DataMasker {
                 "acct_no",
                 "account_no",
                 "iban",
+                "tarjeta",
+                "num_tarjeta",
+                "numero_tarjeta",
+                "cuenta_bancaria",
+                "clabe",
                 "银行卡",
                 "卡号",
                 "银行账号",
@@ -226,6 +241,11 @@ impl DataMasker {
                 "tel_no",
                 "tel_num",
                 "contact_tel",
+                "telefono",
+                "teléfono",
+                "movil",
+                "móvil",
+                "celular",
                 "手机",
                 "电话",
                 "联系方式",
@@ -236,7 +256,7 @@ impl DataMasker {
         }
 
         // 5. Email
-        if matches_any_token(&norm, &["email", "e_mail", "邮箱", "邮件地址"])
+        if matches_any_token(&norm, &["email", "e_mail", "correo", "邮箱", "邮件地址"])
             || norm == "mail"
         {
             return Some(ColumnKind::Email);
@@ -259,6 +279,10 @@ impl DataMasker {
                 "recipient_name",
                 "person_name",
                 "customer_name",
+                "nombre_completo",
+                "nombre_real",
+                "titular",
+                "destinatario",
                 "姓名",
                 "真实姓名",
                 "收件人",
@@ -279,6 +303,9 @@ impl DataMasker {
                 "shipping_addr",
                 "delivery_addr",
                 "street_addr",
+                "direccion",
+                "dirección",
+                "domicilio",
                 "住址",
                 "地址",
             ],
@@ -663,7 +690,20 @@ fn mask_email(s: &str) -> String {
 }
 
 fn mask_id_card(s: &str) -> String {
-    let chars: Vec<char> = s.trim().chars().collect();
+    let trimmed = s.trim();
+    // Preserve US SSN format (`123-45-6789` -> `***-**-6789`)
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 11
+        && bytes[3] == b'-'
+        && bytes[6] == b'-'
+        && bytes[0..3].iter().all(u8::is_ascii_digit)
+        && bytes[4..6].iter().all(u8::is_ascii_digit)
+        && bytes[7..11].iter().all(u8::is_ascii_digit)
+    {
+        return format!("***-**-{}", &trimmed[7..11]);
+    }
+
+    let chars: Vec<char> = trimmed.chars().collect();
     if chars.len() >= 10 {
         let head: String = chars[..4].iter().collect();
         let tail: String = chars[chars.len() - 4..].iter().collect();
@@ -1103,5 +1143,57 @@ mod tests {
         assert!(log.contains("[REDACTED_URL]"));
         assert!(log.contains("***-**-6789"));
         assert!(log.contains("192.168.*.*"));
+    }
+
+    #[test]
+    fn masks_us_and_spanish_localized_columns() {
+        let masker = DataMasker::new(MaskingConfig::default());
+        let cols: Vec<String> = vec![
+            "ssn",
+            "phone_number",
+            "full_name",
+            "shipping_address",
+            "contrasena",
+            "telefono",
+            "correo",
+            "dni",
+            "curp",
+            "cuenta_bancaria",
+            "nombre_completo",
+            "direccion",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let mut rows = vec![vec![
+            json!("123-45-6789"),
+            json!("(415) 555-0199"),
+            json!("Alice Johnson"),
+            json!("742 Evergreen Terrace, Springfield, IL 62704"),
+            json!("MiClaveSecreta!"),
+            json!("+34 612 345 678"),
+            json!("carlos.garcia@ejemplo.es"),
+            json!("12345678Z"),
+            json!("GARC850101HDFRRL09"),
+            json!("ES9121000418450200051332"),
+            json!("Carlos García"),
+            json!("Calle Gran Vía 28, 28013 Madrid"),
+        ]];
+
+        let count = masker.mask_rows(&cols, &mut rows);
+        assert_eq!(count, 12);
+        assert_eq!(rows[0][0], json!("***-**-6789"));
+        assert_eq!(rows[0][1], json!("415****0199"));
+        assert_eq!(rows[0][2], json!("A*** J***"));
+        assert_eq!(rows[0][3], json!("742 Ev****"));
+        assert_eq!(rows[0][4], json!("[REDACTED]"));
+        assert_eq!(rows[0][5], json!("+346****5678"));
+        assert_eq!(rows[0][6], json!("c***@ejemplo.es"));
+        assert_eq!(rows[0][7], json!("1****Z"));
+        assert_eq!(rows[0][8], json!("GARC**********RL09"));
+        assert_eq!(rows[0][9], json!("ES91****************1332"));
+        assert_eq!(rows[0][10], json!("C*** G***"));
+        assert_eq!(rows[0][11], json!("Calle ****"));
     }
 }

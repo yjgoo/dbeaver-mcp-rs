@@ -1,6 +1,6 @@
 # dbeaver-mcp-rs
 
-[English](README.md) | **简体中文**
+[English](README.md) | [Español](README.es.md) | **简体中文**
 
 > **`rs` = Rust & Security** — 一个面向隐私与安全优先设计的纯 Rust [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) Server，让 AI 工具复用你本地 [DBeaver](https://dbeaver.io/) 中已配置的 PostgreSQL 和 MySQL 连接（含多跳 SSH 隧道）执行严格**只读 SQL**，同时**绝不向大模型暴露连接串、凭据，并对查询结果中的敏感数据自动脱敏**。
 
@@ -109,14 +109,14 @@ Agent 会自动从 [Releases](https://github.com/yjgoo/dbeaver-mcp-rs/releases) 
   - **强敏感凭据**（`password`、`passwd`、`secret`、`api_key`、`access_token`、`private_key`、`cvv`、`salt`、`密码`、`密钥` 等）→ `[REDACTED]`
   - **手机号 / 电话** → `138****5678`
   - **邮箱** → `a***@example.com`
-  - **身份证 / 护照 / SSN** → `1101**********002X`
-  - **银行卡 / 账号 / IBAN** → `6222***********0123`
-  - **个人实名**（`real_name`、`full_name`、`holder_name`、`姓名` 等）→ `张**` / `A*** S***`
-  - **详细地址** → 仅保留前 6 位前缀（`上海市浦东新****`）或 `[REDACTED]`
+  - **身份证 / 护照**（`11010519491231002X`）→ `1101**********002X`
+  - **银行卡 / 账号**（`6222021234567890123`）→ `6222***********0123`
+  - **个人实名**（`real_name`、`holder_name`、`姓名` 等，如 `张三丰`）→ `张**`
+  - **详细地址**（`上海市浦东新区张江高科技园区88号`）→ 仅保留前 6 位前缀（`上海市浦东新****`）或 `[REDACTED]`
 - **第二层：值模式与递归 JSON 脱敏**（即便 SQL 起别名如 `SELECT mobile AS x`，或数据藏在 `JSON`/`JSONB`/`TEXT` 备注里也能精准捕获）：
-  - PEM 私钥块、JWT、云/API Key（`sk-`、`AKIA...`、`LTAI...`、`ghp_...`、`AIza...`、`Bearer ...`）、连接串、内联 `password=...`
-  - 邮箱、中国大陆手机号、美国 SSN
-  - **带校验位验证**：18 位中国居民身份证（严格校验 GB 11643-1999 / ISO 7064 MOD 11-2 校验码）与银行卡号（Luhn 算法 + 卡组织 BIN 前缀校验），避免误伤 18/19 位订单号或雪花 ID
+  - PEM 私钥块、JWT、云/API Key（阿里云 `LTAI...`、`sk-`、`AKIA...`、`ghp_...`、`AIza...`、`Bearer ...`）、连接串、内联 `password=...`
+  - 邮箱、中国大陆手机号
+  - **带校验位验证**：18 位中国居民身份证（严格校验 GB 11643-1999 / ISO 7064 MOD 11-2 校验码）与银行卡号（Luhn 算法 + 银联/Visa/Mastercard 等卡组织 BIN 前缀校验），避免误伤 18/19 位订单号或雪花 ID
   - 递归扫描原生 `JSON`/`JSONB` 以及存放在 `TEXT`/`VARCHAR` 中的 JSON 字符串的键名与键值
 - **模式与自定义扩展**：
   - `standard` *（默认）*：启用上述全部规则
@@ -266,14 +266,14 @@ command = 'D:\projects\dbeaver-mcp-rs\target\release\dbeaver-mcp-rs.exe'
 {
   "results": [
     {
-      "columns": ["id", "phone", "email", "status"],
+      "columns": ["id", "real_name", "phone", "id_card", "status"],
       "rows": [
-        [1, "138****5678", "a***@example.com", "PAID"],
-        [2, "139****4321", "b***@example.com", "PENDING"]
+        [1, "张**", "138****5678", "1101**********002X", "PAID"],
+        [2, "李*", "139****4321", "3101**********5678", "PENDING"]
       ],
       "truncated": true,
       "rowLimit": 2,
-      "maskedValues": 4
+      "maskedValues": 6
     },
     {
       "error": {
@@ -319,6 +319,7 @@ dbeaver-mcp-rs/
 │   └── release.yml           # 四平台自动编译打包、SHA256SUMS 与 GitHub Release 发布
 ├── Cargo.toml
 ├── README.md                 # 英文文档
+├── README.es.md              # 西班牙语文档
 ├── README.zh-CN.md           # 简体中文文档
 ├── src/
 │   ├── main.rs               # 入口：加载配置并启动 MCP stdio 服务
